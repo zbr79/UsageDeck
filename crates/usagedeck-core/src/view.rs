@@ -607,25 +607,35 @@ fn cursor_api_tooltip_lines(by_model: &[CursorModelSpend]) -> Vec<String> {
 
 /// Choose at most 2 bars for the taskbar strip (Variant A).
 ///
-/// When a provider has 3+ visible bars (e.g. OpenCode R/W/M or Claude 5h/W/Fable),
-/// keeps the primary bar and promotes whichever remaining bar is highest (most urgent),
-/// preserving original display order.
+/// Drops completely empty bars (`percent == None && resets_at == None`) whenever at least one
+/// populated bar exists (e.g. Claude Ultra plans with only a weekly window and no 5-hour bar).
+/// When a provider has 3+ visible bars (e.g. OpenCode R/W/M or Claude 5h/W/Fable), keeps the
+/// primary bar and promotes whichever remaining bar is highest (most urgent), preserving order.
 pub fn pick_taskbar_bars(bars: &[BarView]) -> Vec<BarView> {
-    if bars.len() <= 2 {
-        return bars.to_vec();
+    let populated: Vec<BarView> = bars
+        .iter()
+        .filter(|b| b.percent.is_some() || b.resets_at.is_some())
+        .cloned()
+        .collect();
+    let active: &[BarView] = if populated.is_empty() {
+        bars
+    } else {
+        &populated
+    };
+    if active.len() <= 2 {
+        return active.to_vec();
     }
-    // Always keep index 0 (primary short-window bar) unless another pair is strictly exhausted,
-    // and pair it with the highest-percent remaining bar.
+    // Always keep index 0 (primary short-window bar) and pair it with the highest-percent remaining bar.
     let mut best_rest = 1usize;
-    let mut best_val = bars[1].percent.unwrap_or(-1.0);
-    for (idx, bar) in bars.iter().enumerate().skip(2) {
+    let mut best_val = active[1].percent.unwrap_or(-1.0);
+    for (idx, bar) in active.iter().enumerate().skip(2) {
         let val = bar.percent.unwrap_or(-1.0);
         if val > best_val {
             best_val = val;
             best_rest = idx;
         }
     }
-    vec![bars[0].clone(), bars[best_rest].clone()]
+    vec![active[0].clone(), active[best_rest].clone()]
 }
 
 fn filter_hidden_bars(bars: Vec<BarView>, hidden: &[String]) -> Vec<BarView> {
@@ -1283,7 +1293,15 @@ where
             }
         }
 
-        let mut raw_bars = vec![five_bar, weekly_bar];
+        let has_five_hour = u.five_hour.percent.is_some() || u.five_hour.resets_at.is_some();
+        let has_weekly = u.weekly.percent.is_some() || u.weekly.resets_at.is_some();
+        let mut raw_bars = Vec::new();
+        if has_five_hour || (!has_weekly && u.weekly_scoped.is_empty()) {
+            raw_bars.push(five_bar);
+        }
+        if has_weekly || raw_bars.is_empty() {
+            raw_bars.push(weekly_bar);
+        }
         for scoped in &u.weekly_scoped {
             let mut bar = BarView::new(
                 "scoped",
@@ -1608,15 +1626,20 @@ fn build_codex_items(
             .and_then(|v| serde_json::from_value(v.clone()).ok());
         let Some(u) = usage else { continue };
 
-        let mut raw_bars = vec![BarView::new(
-            "fiveHour",
-            "5h",
-            u.used_percent,
-            u.reset_at.clone(),
-            now_ms,
-            auth_expired,
-        )];
-        if u.weekly_used_percent.is_some() || u.weekly_reset_at.is_some() {
+        let has_five_hour = u.used_percent.is_some() || u.reset_at.is_some();
+        let has_weekly = u.weekly_used_percent.is_some() || u.weekly_reset_at.is_some();
+        let mut raw_bars = Vec::new();
+        if has_five_hour || !has_weekly {
+            raw_bars.push(BarView::new(
+                "fiveHour",
+                "5h",
+                u.used_percent,
+                u.reset_at.clone(),
+                now_ms,
+                auth_expired,
+            ));
+        }
+        if has_weekly {
             raw_bars.push(BarView::new(
                 "weekly",
                 "Weekly",
@@ -4198,6 +4221,70 @@ mod tests {
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].key, "rolling");
         assert_eq!(picked[1].key, "monthly");
+    }
+
+    #[test]
+    fn pick_taskbar_bars_skips_absent_window_when_other_bar_is_populated() {
+        let bars = vec![
+            BarView::new("fiveHour", "5h", None, None, NOW, false),
+            BarView::new(
+                "weekly",
+                "Weekly",
+                Some(100.0),
+                Some(iso_in(29 * 60)),
+                NOW,
+                false,
+            ),
+        ];
+        let picked = pick_taskbar_bars(&bars);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].key, "weekly");
+        assert_eq!(picked[0].percent, Some(100.0));
+    }
+
+    #[test]
+    fn claude_ultra_without_five_hour_bar_shows_only_weekly_bar() {
+        let row = serde_json::json!({
+            "id": "ultra@example.com",
+            "active": true,
+            "stale": false,
+            "usage": {
+                "email": "ultra@example.com",
+                "displayName": null,
+                "signedIn": true,
+                "subscribed": true,
+                "subscriptionType": "ultra",
+                "planName": "Ultra",
+                "fiveHour": { "percent": null, "resetsAt": null },
+                "weekly": { "percent": 100.0, "resetsAt": iso_in(29 * 60) },
+                "weeklyOpus": null,
+                "weeklySonnet": null,
+                "weeklyScoped": [],
+                "resetCredits": null,
+                "resets": null,
+                "billingType": null,
+                "rateLimitTier": null,
+                "orgUuid": null
+            }
+        });
+        let settings = Settings::default();
+        let spend = ClaudeSpendInfo {
+            rate_text: Some("$31/h".to_string()),
+            rate_severity: BarSeverity::Warn,
+            summary: None,
+        };
+        let (items, snoozed) =
+            build_claude_items(&[row], &settings, &spend, NOW, |_| (None, Vec::new()));
+        assert_eq!(snoozed, 0);
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.taskbar_bars.len(), 1);
+        assert_eq!(item.taskbar_bars[0].key, "weekly");
+        assert_eq!(item.flyout_bars.len(), 1);
+        assert_eq!(item.flyout_bars[0].key, "weekly");
+        assert_eq!(item.hover_bars.len(), 1);
+        assert_eq!(item.hover_bars[0].key, "weekly");
+        assert!(item.exhausted);
     }
 
     #[test]

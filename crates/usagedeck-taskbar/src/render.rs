@@ -885,9 +885,8 @@ impl Renderer {
     /// When `hovered_pill` is `Some(item_index)`, only that provider pill receives the hover
     /// highlight so hovering individual pills matches the per-pill tooltip cleanly. When
     /// `hovered_icon_pill` matches an OpenCode pill, its icon shows a copy-key affordance.
-    /// When `hovered_hide_pill` matches an exhausted pill's top-right `×` chip, that chip
-    /// highlights in danger red. When `forced_contrast_backdrop` is `true` (explicit theme
-    /// opposite the actual taskbar background), pills render a subtle high-contrast plate at rest.
+    /// When `forced_contrast_backdrop` is `true` (explicit theme opposite the actual taskbar
+    /// background), pills render a subtle high-contrast plate at rest.
     #[allow(clippy::too_many_arguments)]
     pub fn render_strip(
         &self,
@@ -901,7 +900,6 @@ impl Renderer {
         hovered: bool,
         hovered_pill: Option<usize>,
         hovered_icon_pill: Option<usize>,
-        hovered_hide_pill: Option<usize>,
         hovered_system: bool,
         forced_contrast_backdrop: bool,
         update_flash: Option<UpdateFlashFrame>,
@@ -1004,8 +1002,6 @@ impl Renderer {
                                 || (drag_state.is_none() && hovered_pill == Some(slot.item_index));
                             let icon_hovered =
                                 drag_state.is_none() && hovered_icon_pill == Some(slot.item_index);
-                            let hide_hovered =
-                                drag_state.is_none() && hovered_hide_pill == Some(slot.item_index);
                             let meter_now_ms = if snapshot.is_demo {
                                 snapshot.updated_at_ms
                             } else {
@@ -1021,7 +1017,6 @@ impl Renderer {
                                 &pal,
                                 pill_hovered,
                                 icon_hovered,
-                                hide_hovered,
                                 forced_contrast_backdrop,
                                 snapshot.taskbar_meter_style,
                                 snapshot.taskbar_exhausted_style,
@@ -1269,46 +1264,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Render the sleek top-right `×` hide-until-reset chip on a hovered exhausted taskbar pill.
-    fn draw_pill_hide_chip(
-        &self,
-        rt: &ID2D1DCRenderTarget,
-        hr: DipRect,
-        theme: TaskbarTheme,
-        pal: &Palette,
-        hide_hovered: bool,
-    ) -> Result<()> {
-        let bg = if hide_hovered {
-            rgba(239, 68, 68, 0.24)
-        } else if theme == TaskbarTheme::Dark {
-            rgba(255, 255, 255, 0.14)
-        } else {
-            rgba(0, 0, 0, 0.09)
-        };
-        let border = if hide_hovered {
-            pal.pill_border_danger
-        } else if theme == TaskbarTheme::Dark {
-            rgba(255, 255, 255, 0.22)
-        } else {
-            rgba(0, 0, 0, 0.16)
-        };
-        let fg = if hide_hovered { pal.danger } else { pal.muted };
-        self.fill_rounded(rt, hr, 4.0, bg)?;
-        self.stroke_rounded(rt, hr, 4.0, 1.0, border)?;
-        self.draw_text(
-            rt,
-            "×",
-            &self.fmt_icon,
-            DipRect {
-                x: hr.x,
-                y: hr.y - 0.5,
-                w: hr.w,
-                h: hr.h,
-            },
-            fg,
-        )
-    }
-
     /// Paint the brief animated "Update complete" notification card right on top of the first
     /// taskbar card, clipped strictly to its slot bounds.
     fn draw_update_complete_card(
@@ -1466,7 +1421,6 @@ impl Renderer {
         pal: &Palette,
         hovered: bool,
         icon_hovered: bool,
-        hide_hovered: bool,
         forced_contrast_backdrop: bool,
         meter_style: TaskbarMeterStyle,
         exhausted_style: TaskbarExhaustedStyle,
@@ -1481,7 +1435,6 @@ impl Renderer {
                 pal,
                 hovered,
                 icon_hovered,
-                hide_hovered,
                 forced_contrast_backdrop,
                 meter_style,
                 exhausted_style,
@@ -1495,7 +1448,6 @@ impl Renderer {
                 pal,
                 hovered,
                 icon_hovered,
-                hide_hovered,
                 forced_contrast_backdrop,
             ),
         }
@@ -1511,7 +1463,6 @@ impl Renderer {
         pal: &Palette,
         hovered: bool,
         icon_hovered: bool,
-        hide_hovered: bool,
         forced_contrast_backdrop: bool,
         meter_style: TaskbarMeterStyle,
         exhausted_style: TaskbarExhaustedStyle,
@@ -1633,11 +1584,6 @@ impl Renderer {
                     pal.muted
                 },
             )?;
-            if hovered {
-                if let Some(hr) = slot.hide_rect {
-                    self.draw_pill_hide_chip(rt, hr, theme, pal, hide_hovered)?;
-                }
-            }
             return Ok(());
         }
 
@@ -1691,11 +1637,6 @@ impl Renderer {
                 },
                 pal.text,
             )?;
-            if hovered {
-                if let Some(hr) = slot.hide_rect {
-                    self.draw_pill_hide_chip(rt, hr, theme, pal, hide_hovered)?;
-                }
-            }
             return Ok(());
         }
 
@@ -1738,8 +1679,8 @@ impl Renderer {
             };
 
             // Top row: `R`/`W` tag on the left, `%` (or `FULL` badge) on the right.
-            let pct_w = 27.0;
-            let left_w = (m.w - pct_w).max(18.0);
+            let pct_w = 33.0;
+            let left_w = (m.w - pct_w).max(16.0);
             if meter_style == TaskbarMeterStyle::TintedTag {
                 let chip_w = if tag.len() <= 1 { 12.5 } else { 17.5 };
                 let chip_rect = DipRect {
@@ -1958,12 +1899,6 @@ impl Renderer {
             }
         }
 
-        if hovered {
-            if let Some(hr) = slot.hide_rect {
-                self.draw_pill_hide_chip(rt, hr, theme, pal, hide_hovered)?;
-            }
-        }
-
         Ok(())
     }
 
@@ -1977,7 +1912,6 @@ impl Renderer {
         pal: &Palette,
         hovered: bool,
         icon_hovered: bool,
-        hide_hovered: bool,
         forced_contrast_backdrop: bool,
     ) -> Result<()> {
         let r = slot.rect;
@@ -2026,11 +1960,6 @@ impl Renderer {
                     pal.muted
                 },
             )?;
-            if hovered {
-                if let Some(hr) = slot.hide_rect {
-                    self.draw_pill_hide_chip(rt, hr, theme, pal, hide_hovered)?;
-                }
-            }
             return Ok(());
         }
 
@@ -2125,12 +2054,6 @@ impl Renderer {
                     },
                     pal.muted,
                 )?;
-            }
-        }
-
-        if hovered {
-            if let Some(hr) = slot.hide_rect {
-                self.draw_pill_hide_chip(rt, hr, theme, pal, hide_hovered)?;
             }
         }
 
