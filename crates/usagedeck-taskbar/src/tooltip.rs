@@ -106,34 +106,37 @@ const CARD_RADIUS_DIP: f32 = 10.0;
 const CARD_GAP_DIP: f32 = 8.0;
 const CARD_MARGIN_DIP: f32 = 8.0;
 
-const HEADER_ROW_H_DIP: f32 = 28.0;
-const SETTINGS_BTN_SIZE_DIP: f32 = 28.0;
+const CONTROL_H_DIP: f32 = 26.0;
+const CONTROL_RADIUS_DIP: f32 = 6.0;
+
+const HEADER_ROW_H_DIP: f32 = CONTROL_H_DIP;
+const SETTINGS_BTN_SIZE_DIP: f32 = CONTROL_H_DIP;
 const HEADER_ICON_DIP: f32 = 20.0;
 const HEADER_ICON_GAP_DIP: f32 = 8.0;
-const HEADER_SUB_H_DIP: f32 = 14.0;
+const HEADER_SUB_H_DIP: f32 = 15.0;
 const HEADER_MIN_TITLE_W_DIP: f32 = 52.0;
 
-const BADGE_H_DIP: f32 = 21.0;
-const BADGE_PAD_X_DIP: f32 = 8.0;
+const BADGE_H_DIP: f32 = CONTROL_H_DIP;
+const BADGE_PAD_X_DIP: f32 = 9.0;
 const BADGE_GAP_DIP: f32 = 6.0;
-const BADGE_RADIUS_DIP: f32 = 6.0;
+const BADGE_RADIUS_DIP: f32 = CONTROL_RADIUS_DIP;
 
 const SECTION_GAP_DIP: f32 = 10.0;
 const BAR_GAP_DIP: f32 = 10.0;
 const BAR_META_H_DIP: f32 = 16.0;
-const BAR_PCT_W_DIP: f32 = 38.0;
-const BAR_TRACK_GAP_DIP: f32 = 4.0;
+const BAR_PCT_W_DIP: f32 = 46.0;
+const BAR_TRACK_GAP_DIP: f32 = 5.0;
 const BAR_TRACK_H_DIP: f32 = 6.0;
 const BAR_TRACK_RADIUS_DIP: f32 = 3.0;
 const BAR_PACE_TICK_W_DIP: f32 = 1.5;
 const BAR_PACE_TICK_H_DIP: f32 = 10.0;
 
-const FOOTER_DIVIDER_GAP_DIP: f32 = 7.0;
-const FOOTER_MIN_H_DIP: f32 = 24.0;
-const FOOTER_BTN_H_DIP: f32 = 24.0;
-const FOOTER_BTN_PAD_X_DIP: f32 = 9.0;
+const FOOTER_DIVIDER_GAP_DIP: f32 = 8.0;
+const FOOTER_MIN_H_DIP: f32 = CONTROL_H_DIP;
+const FOOTER_BTN_H_DIP: f32 = CONTROL_H_DIP;
+const FOOTER_BTN_PAD_X_DIP: f32 = 10.0;
 const FOOTER_BTN_GAP_DIP: f32 = 6.0;
-const FOOTER_BTN_RADIUS_DIP: f32 = 6.0;
+const FOOTER_BTN_RADIUS_DIP: f32 = CONTROL_RADIUS_DIP;
 
 #[derive(Clone, Copy)]
 struct HoverPalette {
@@ -142,7 +145,6 @@ struct HoverPalette {
     card_border: D2D1_COLOR_F,
     text_primary: D2D1_COLOR_F,
     text_muted: D2D1_COLOR_F,
-    text_caption: D2D1_COLOR_F,
     track_bg: D2D1_COLOR_F,
     pace_tick: D2D1_COLOR_F,
     ok: D2D1_COLOR_F,
@@ -167,7 +169,6 @@ impl HoverPalette {
                 card_border: rgba(0, 212, 146, 0.48),
                 text_primary: rgba(244, 244, 246, 0.98),
                 text_muted: rgba(154, 160, 172, 0.92),
-                text_caption: rgba(113, 118, 130, 0.95),
                 track_bg: rgba(255, 255, 255, 0.12),
                 pace_tick: rgba(255, 255, 255, 0.65),
                 ok: rgba(0, 212, 146, 1.0),
@@ -186,7 +187,6 @@ impl HoverPalette {
                 card_border: rgba(0, 153, 102, 0.40),
                 text_primary: rgba(22, 24, 28, 0.96),
                 text_muted: rgba(82, 88, 102, 0.90),
-                text_caption: rgba(113, 120, 133, 0.95),
                 track_bg: rgba(15, 23, 42, 0.12),
                 pace_tick: rgba(22, 24, 28, 0.55),
                 ok: rgba(0, 153, 102, 1.0),
@@ -205,7 +205,6 @@ impl HoverPalette {
                 card_border: rgba(255, 255, 255, 0.14),
                 text_primary: rgba(244, 244, 246, 0.98),
                 text_muted: rgba(161, 161, 170, 0.92),
-                text_caption: rgba(113, 113, 122, 0.95),
                 track_bg: rgba(255, 255, 255, 0.12),
                 pace_tick: rgba(255, 255, 255, 0.65),
                 ok: rgba(16, 185, 129, 1.0),
@@ -224,7 +223,6 @@ impl HoverPalette {
                 card_border: rgba(0, 0, 0, 0.12),
                 text_primary: rgba(20, 20, 24, 0.96),
                 text_muted: rgba(82, 82, 91, 0.90),
-                text_caption: rgba(113, 113, 122, 0.95),
                 track_bg: rgba(24, 24, 28, 0.12),
                 pace_tick: rgba(24, 24, 28, 0.55),
                 ok: rgba(5, 150, 105, 1.0),
@@ -472,7 +470,6 @@ enum FooterStyle {
     HintAccent,
     HintOk,
     HintDanger,
-    Exhausted,
     Muted,
 }
 
@@ -490,7 +487,7 @@ fn resolve_footer(item: &ProviderItem, footer_hint: Option<&str>) -> (String, Fo
     }
 
     if item.exhausted && item.exhausted_until_ms.is_some() {
-        return ("Limit full".to_string(), FooterStyle::Exhausted);
+        return ("Hide until reset".to_string(), FooterStyle::Muted);
     }
 
     (String::new(), FooterStyle::Muted)
@@ -825,7 +822,7 @@ impl TooltipWindow {
                 &dwrite,
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                10.0,
+                10.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
             )?;
@@ -833,7 +830,7 @@ impl TooltipWindow {
                 &dwrite,
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                10.5,
+                11.0,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
             )?;
@@ -849,7 +846,7 @@ impl TooltipWindow {
                 &dwrite,
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                10.0,
+                10.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
             )?;
@@ -857,7 +854,7 @@ impl TooltipWindow {
                 &dwrite,
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_BOLD,
-                11.5,
+                11.0,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 false,
             )?;
@@ -865,7 +862,7 @@ impl TooltipWindow {
                 &dwrite,
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                10.0,
+                10.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
             )?;
@@ -873,7 +870,7 @@ impl TooltipWindow {
                 &dwrite,
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                10.0,
+                10.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
             )?;
@@ -881,7 +878,7 @@ impl TooltipWindow {
                 &dwrite,
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                10.5,
+                11.0,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
             )?;
@@ -1976,7 +1973,7 @@ impl TooltipWindow {
                             &self.fmt_bar_reset,
                             DipRect {
                                 x: reset_x,
-                                y: mb.y + 0.5,
+                                y: mb.y,
                                 w: reset_w,
                                 h: BAR_META_H_DIP,
                             },
@@ -2029,8 +2026,7 @@ impl TooltipWindow {
                     FooterStyle::HintAccent => (&self.fmt_footer_bold, pal.accent),
                     FooterStyle::HintOk => (&self.fmt_footer_bold, pal.ok),
                     FooterStyle::HintDanger => (&self.fmt_footer_bold, pal.danger),
-                    FooterStyle::Exhausted => (&self.fmt_footer_bold, with_alpha(pal.danger, 0.92)),
-                    FooterStyle::Muted => (&self.fmt_footer, pal.text_caption),
+                    FooterStyle::Muted => (&self.fmt_footer, pal.text_muted),
                 };
                 draw_text(
                     rt,
@@ -2789,7 +2785,7 @@ unsafe fn make_gear_icon_format(dwrite: &IDWriteFactory) -> Option<IDWriteTextFo
                 dwrite,
                 family,
                 DWRITE_FONT_WEIGHT_NORMAL,
-                14.5,
+                13.5,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
             ) {

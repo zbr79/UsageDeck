@@ -121,7 +121,6 @@ struct AppState {
     strip_hovered: bool,
     strip_hovered_pill: Option<usize>,
     strip_hovered_icon_pill: Option<usize>,
-    strip_hovered_hide_pill: Option<usize>,
     strip_hovered_system: bool,
     strip_tracking_leave: bool,
     pending_hover_pill: Option<usize>,
@@ -775,9 +774,7 @@ fn update_active_tooltip(state: &mut AppState) {
         };
         let anchor = pill_screen_rect_px(sx, sy, pill_rect, metrics.scale);
         let footer_hint: Option<String> = if !state.hover_card_hovered {
-            if state.strip_hovered_hide_pill == Some(pill_idx) {
-                Some("Click × to hide until reset".to_string())
-            } else if state.strip_hovered_icon_pill == Some(pill_idx)
+            if state.strip_hovered_icon_pill == Some(pill_idx)
                 && item.provider == ProviderKind::OpenCode
             {
                 Some("Click icon to copy API key".to_string())
@@ -996,7 +993,6 @@ fn sync_and_paint_strip_ui() {
             state.strip_hovered || state.hover_card_hovered,
             effective_hovered_pill,
             state.strip_hovered_icon_pill,
-            state.strip_hovered_hide_pill,
             effective_hovered_system,
             forced_contrast_backdrop,
             update_flash,
@@ -1171,20 +1167,6 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Resolve the hide-until-reset target for snapshot item `item_idx`, if it is exhausted with a
-/// known future reset time.
-fn hide_target_for(state: &AppState, item_idx: usize) -> Option<HideTarget> {
-    let (snapshot, _) = state.shared.get();
-    let item = snapshot.items.get(item_idx)?;
-    let until = exhausted_until_ms(item, snapshot.updated_at_ms)?;
-    Some((
-        item.provider,
-        item.account_id.clone(),
-        item.title.clone(),
-        until,
-    ))
-}
-
 fn hide_target_with_toast(target: HideTarget, anchor: Option<RECT>) {
     let (provider, account_id, title, until_ms) = target;
     let remaining = format_remaining(until_ms.saturating_sub(now_epoch_ms()));
@@ -1203,15 +1185,8 @@ enum StripClickAction {
     None,
     OpenHoverCard,
     OpenSettings,
-    CopyOpenCodeKey {
-        email: String,
-        anchor: Option<RECT>,
-    },
+    CopyOpenCodeKey { email: String, anchor: Option<RECT> },
     OpenCursor,
-    HideUntilReset {
-        target: HideTarget,
-        anchor: Option<RECT>,
-    },
 }
 
 unsafe extern "system" fn win_event_proc(
@@ -1630,9 +1605,6 @@ unsafe extern "system" fn strip_wnd_proc(
                 if slots.len() < 2 {
                     return None;
                 }
-                if layout.hit_test_pill_hide(dx, dy).is_some() {
-                    return None;
-                }
                 let hit_pill = layout.hit_test_pill(dx, dy)?;
                 if let Some(icon_idx) = layout.hit_test_pill_icon(dx, dy) {
                     let (snapshot, _) = s.shared.get();
@@ -1710,7 +1682,6 @@ unsafe extern "system" fn strip_wnd_proc(
                 let layout = s.strip_layout.as_ref();
                 let hit_pill = layout.and_then(|l| l.hit_test_pill(dx, dy));
                 let hit_icon = layout.and_then(|l| l.hit_test_pill_icon(dx, dy));
-                let hit_hide = layout.and_then(|l| l.hit_test_pill_hide(dx, dy));
                 let hit_system = layout.is_some_and(|l| l.hit_test_system(dx, dy));
 
                 // Never arm or open a hover card while our Fluent context menu is active.
@@ -1799,7 +1770,6 @@ unsafe extern "system" fn strip_wnd_proc(
                 let changed = !s.strip_hovered
                     || hit_pill != s.strip_hovered_pill
                     || hit_icon != s.strip_hovered_icon_pill
-                    || hit_hide != s.strip_hovered_hide_pill
                     || hit_system != s.strip_hovered_system
                     || prev_active != s.active_hover_pill
                     || prev_active_sys != s.active_hover_system;
@@ -1807,7 +1777,6 @@ unsafe extern "system" fn strip_wnd_proc(
                     s.strip_hovered = true;
                     s.strip_hovered_pill = hit_pill;
                     s.strip_hovered_icon_pill = hit_icon;
-                    s.strip_hovered_hide_pill = hit_hide;
                     s.strip_hovered_system = hit_system;
                 }
                 (changed, open_op, close_op)
@@ -1854,13 +1823,11 @@ unsafe extern "system" fn strip_wnd_proc(
                 if s.strip_hovered
                     || s.strip_hovered_pill.is_some()
                     || s.strip_hovered_icon_pill.is_some()
-                    || s.strip_hovered_hide_pill.is_some()
                     || s.strip_hovered_system
                 {
                     s.strip_hovered = false;
                     s.strip_hovered_pill = None;
                     s.strip_hovered_icon_pill = None;
-                    s.strip_hovered_hide_pill = None;
                     s.strip_hovered_system = false;
                     update_active_tooltip(s);
                     (true, arm_timer)
@@ -1906,15 +1873,6 @@ unsafe extern "system" fn strip_wnd_proc(
                 let scale = s.metrics.map_or(1.0, |m| m.scale);
                 let (dx, dy) = cursor_dip(lparam, scale);
                 let (sx, sy, _, _) = s.strip_pos;
-
-                // Never treat a double-click on the tiny exhausted `×` chip as an app launch.
-                if s.strip_layout
-                    .as_ref()
-                    .and_then(|l| l.hit_test_pill_hide(dx, dy))
-                    .is_some()
-                {
-                    return DblClickAction::None;
-                }
 
                 if let Some(item_idx) = s
                     .strip_layout
@@ -2050,21 +2008,7 @@ unsafe extern "system" fn strip_wnd_proc(
                         .map(|r| pill_screen_rect_px(sx, sy, r, scale))
                 };
 
-                // 1. Hovered `×` chip on an exhausted pill: hide until it resets.
-                if let Some(item_idx) = s
-                    .strip_layout
-                    .as_ref()
-                    .and_then(|l| l.hit_test_pill_hide(dx, dy))
-                {
-                    if let Some(target) = hide_target_for(s, item_idx) {
-                        return StripClickAction::HideUntilReset {
-                            target,
-                            anchor: anchor_for(s, item_idx),
-                        };
-                    }
-                }
-
-                // 2. Provider icon actions (OpenCode copy key, Cursor sign-in).
+                // 1. Provider icon actions (OpenCode copy key, Cursor sign-in).
                 if let Some(item_idx) = s
                     .strip_layout
                     .as_ref()
@@ -2135,9 +2079,6 @@ unsafe extern "system" fn strip_wnd_proc(
                     copy_opencode_key(email, anchor);
                 }
                 StripClickAction::OpenCursor => open_cursor_and_watch_ui(),
-                StripClickAction::HideUntilReset { target, anchor } => {
-                    hide_target_with_toast(target, anchor);
-                }
             }
             LRESULT(0)
         }
@@ -2667,7 +2608,6 @@ pub fn run_ui(
                 strip_hovered: false,
                 strip_hovered_pill: None,
                 strip_hovered_icon_pill: None,
-                strip_hovered_hide_pill: None,
                 strip_hovered_system: false,
                 strip_tracking_leave: false,
                 pending_hover_pill: None,
@@ -2845,7 +2785,6 @@ mod tests {
                 w: 16.0,
                 h: 34.0,
             },
-            hide_rect: None,
             extended: false,
             style: PillStyle::WideMeters,
             meter_rects: Vec::new(),
