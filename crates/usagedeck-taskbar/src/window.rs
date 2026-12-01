@@ -21,12 +21,15 @@ use crate::layout::{
     compute_strip_layout, exhausted_until_ms, PillSlot, PillStyle, StripLayout, StripMode,
 };
 use crate::poller::{PollerCmd, SharedSnapshot, WM_APP_SNAPSHOT};
-use crate::render::{compute_update_flash_frame, Renderer};
+use crate::render::{
+    apply_collapse_to_layout, compute_update_flash_frame, set_strip_alpha, Renderer,
+};
 use crate::settings_dialog;
 use crate::taskbar::{query_taskbar, StableStripAnchor, TaskbarMetrics, TaskbarTheme};
 use crate::tooltip::{
-    pill_screen_rect_px, HoverCardAction, TooltipWindow, WM_APP_HOVER_CARD_CLICK,
-    WM_APP_HOVER_CARD_LEAVE, WM_APP_HOVER_CARD_MOVE, WM_APP_HOVER_CARD_RCLICK,
+    compute_toast_frame, pill_screen_rect_px, HoverCardAction, TooltipWindow,
+    WM_APP_HOVER_CARD_CLICK, WM_APP_HOVER_CARD_LEAVE, WM_APP_HOVER_CARD_MOVE,
+    WM_APP_HOVER_CARD_RCLICK,
 };
 use crate::updater::UpdaterHandle;
 use std::cell::RefCell;
@@ -83,7 +86,11 @@ const TIMER_ANIM_MS: u32 = 16;
 const TIMER_HOVER_OPEN_ID: usize = 5;
 const HOVER_OPEN_DELAY_MS: u32 = 1000;
 const HOVER_DISMISS_GRACE: Duration = Duration::from_millis(260);
-const TOAST_DURATION: Duration = Duration::from_millis(2200);
+const TOAST_DURATION_MS: u64 = 2400;
+const EARLY_RESET_TOAST_MS: u64 = 4200;
+const HIDE_CARD_ANIM_MS: f32 = 200.0;
+const STRIP_FADE_IN_MS: f32 = 180.0;
+const STRIP_FADE_OUT_MS: f32 = 140.0;
 const DRAG_THRESHOLD_DIP: f32 = 6.0;
 
 const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
@@ -102,7 +109,26 @@ static PENDING_TOAST: Mutex<Option<(String, Option<RECT>)>> = Mutex::new(None);
 struct ToastNotice {
     text: String,
     anchor: Option<RECT>,
-    expires_at: Instant,
+    started_at: Instant,
+    duration_ms: u64,
+}
+
+struct HideCardAnim {
+    provider: ProviderKind,
+    account_id: String,
+    started_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StripFadeAnim {
+    Idle,
+    Opening {
+        started_at: Instant,
+    },
+    Closing {
+        started_at: Instant,
+        start_alpha: u8,
+    },
 }
 
 struct AppState {
@@ -140,6 +166,10 @@ struct AppState {
     drag_target_slot: Option<usize>,
     fullscreen_debounce: fullscreen::Debounce,
     strip_visible: bool,
+    strip_fade: StripFadeAnim,
+    strip_alpha: u8,
+    hide_card_anim: Option<HideCardAnim>,
+    anim_timer_running: bool,
     toast: Option<ToastNotice>,
     update_flash_pending: bool,
     update_flash_started_at: Option<Instant>,
@@ -506,6 +536,8 @@ fn hide_card_until_reset_ui(provider: ProviderKind, account_id: String, until_ms
             s.snoozed_until.insert(key, until_ms);
             s
         }));
+        // Let the 200ms taskbar collapse animation finish before the poller publishes a fresh snapshot.
+        std::thread::sleep(Duration::from_millis(HIDE_CARD_ANIM_MS as u64 + 30));
         if let Some(tx) = poller_tx {
             let _ = tx.send(PollerCmd::RefreshNow);
         }
@@ -707,6 +739,67 @@ fn clear_hover_card_state(state: &mut AppState) {
     hide_tooltip(state);
 }
 
+fn clear_hover_card_state_smooth(state: &mut AppState) {
+    state.pending_hover_pill = None;
+    state.pending_hover_system = false;
+    state.active_hover_pill = None;
+    state.active_hover_system = false;
+    state.hover_card_hovered = false;
+    state.hover_dismiss_at = None;
+    if let Some(ref mut tip) = state.tooltip {
+        tip.begin_hide();
+    }
+}
+
+fn wants_anim_timer(state: &AppState) -> bool {
+    state.update_flash_started_at.is_some()
+        || state.hide_card_anim.is_some()
+        || !matches!(state.strip_fade, StripFadeAnim::Idle)
+        || state.toast.is_some()
+        || state
+            .tooltip
+            .as_ref()
+            .is_some_and(TooltipWindow::is_animating)
+}
+
+fn compute_anim_timer_op(state: &mut AppState) -> AnimTimerOp {
+    let want = wants_anim_timer(state);
+    if want && !state.anim_timer_running {
+        state.anim_timer_running = true;
+        AnimTimerOp::Start
+    } else if !want && state.anim_timer_running {
+        state.anim_timer_running = false;
+        AnimTimerOp::Stop
+    } else {
+        AnimTimerOp::None
+    }
+}
+
+fn apply_anim_timer_op(hwnd: HWND, op: AnimTimerOp) {
+    match op {
+        AnimTimerOp::None => {}
+        AnimTimerOp::Start => {
+            // SAFETY: 60fps animation timer on our own strip HWND.
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_ANIM_ID, TIMER_ANIM_MS, None);
+            }
+        }
+        AnimTimerOp::Stop => {
+            // SAFETY: stops the 60fps animation timer as soon as all transitions settle.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+            }
+        }
+    }
+}
+
+fn sync_anim_timer_ui() {
+    let op = try_with_state(|s| (s.strip_hwnd, compute_anim_timer_op(s)));
+    if let Some((hwnd, timer_op)) = op {
+        apply_anim_timer_op(hwnd, timer_op);
+    }
+}
+
 fn point_in_rect(pt: POINT, r: RECT, pad: i32) -> bool {
     pt.x >= r.left - pad && pt.x <= r.right + pad && pt.y >= r.top - pad && pt.y <= r.bottom + pad
 }
@@ -736,9 +829,10 @@ fn update_active_tooltip(state: &mut AppState) {
     let (snapshot, _) = state.shared.get();
     let theme = effective_theme(snapshot.theme_mode, metrics.theme);
 
-    // 1. Brief toast notice (e.g. "Key copied" / "Hidden until reset") takes precedence for ~2.2s.
+    // 1. Animated Fluent toast notice takes precedence over hover cards while active.
     if let Some(ref toast) = state.toast {
-        if Instant::now() < toast.expires_at {
+        let elapsed_ms = toast.started_at.elapsed().as_millis() as u64;
+        if let Some(frame) = compute_toast_frame(elapsed_ms, toast.duration_ms) {
             let (sx, sy, sw, sh) = state.strip_pos;
             let anchor = toast.anchor.unwrap_or(RECT {
                 left: sx,
@@ -747,15 +841,16 @@ fn update_active_tooltip(state: &mut AppState) {
                 bottom: sy + sh.max(1),
             });
             if let Some(ref mut tip) = state.tooltip {
-                tip.show(&toast.text, anchor, &metrics, theme);
+                tip.show_toast_frame(&toast.text, anchor, &metrics, theme, frame);
             }
             return;
         }
         state.toast = None;
+        hide_tooltip(state);
     }
 
     // 2. Taskbar strip hover: only show hover cards once activated (after 1s dwell or direct click).
-    if !state.strip_visible {
+    if !state.strip_visible || matches!(state.strip_fade, StripFadeAnim::Closing { .. }) {
         clear_hover_card_state(state);
         return;
     }
@@ -769,7 +864,7 @@ fn update_active_tooltip(state: &mut AppState) {
         let (Some(item), Some(pill_rect)) =
             (snapshot.items.get(pill_idx), layout.pill_rect(pill_idx))
         else {
-            clear_hover_card_state(state);
+            clear_hover_card_state_smooth(state);
             return;
         };
         let anchor = pill_screen_rect_px(sx, sy, pill_rect, metrics.scale);
@@ -816,7 +911,9 @@ fn update_active_tooltip(state: &mut AppState) {
     state.active_hover_system = false;
     state.hover_card_hovered = false;
     state.hover_dismiss_at = None;
-    hide_tooltip(state);
+    if state.tooltip.as_ref().is_some_and(|t| !t.is_animating()) {
+        hide_tooltip(state);
+    }
 }
 
 enum AnimTimerOp {
@@ -826,13 +923,116 @@ enum AnimTimerOp {
 }
 
 enum StripWindowOp {
-    None,
-    Hide(HWND),
+    None {
+        strip_hwnd: HWND,
+        anim_timer: AnimTimerOp,
+    },
+    Hide {
+        strip_hwnd: HWND,
+        anim_timer: AnimTimerOp,
+    },
     Show {
         strip_hwnd: HWND,
         need_show: bool,
         anim_timer: AnimTimerOp,
     },
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn ease_in_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    c * c * c
+}
+
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    if c < 0.5 {
+        4.0 * c * c * c
+    } else {
+        1.0 - (-2.0 * c + 2.0).powi(3) * 0.5
+    }
+}
+
+/// Begin or advance a smooth 140ms strip fade-out before calling `ShowWindow(SW_HIDE)`.
+fn begin_or_step_strip_hide(state: &mut AppState) -> StripWindowOp {
+    clear_hover_card_state(state);
+    if !state.strip_visible {
+        state.strip_fade = StripFadeAnim::Idle;
+        state.strip_alpha = 255;
+        return StripWindowOp::None {
+            strip_hwnd: state.strip_hwnd,
+            anim_timer: compute_anim_timer_op(state),
+        };
+    }
+    let (started_at, start_alpha) = match state.strip_fade {
+        StripFadeAnim::Closing {
+            started_at,
+            start_alpha,
+        } => (started_at, start_alpha),
+        _ => {
+            let now = Instant::now();
+            let alpha = state.strip_alpha.max(1);
+            state.strip_fade = StripFadeAnim::Closing {
+                started_at: now,
+                start_alpha: alpha,
+            };
+            (now, alpha)
+        }
+    };
+    let t = (started_at.elapsed().as_secs_f32() * 1000.0 / STRIP_FADE_OUT_MS).clamp(0.0, 1.0);
+    let alpha = ((1.0 - ease_in_cubic(t)) * f32::from(start_alpha))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    state.strip_alpha = alpha;
+    if t >= 1.0 || alpha == 0 {
+        state.strip_visible = false;
+        state.strip_fade = StripFadeAnim::Idle;
+        state.strip_alpha = 255;
+        StripWindowOp::Hide {
+            strip_hwnd: state.strip_hwnd,
+            anim_timer: compute_anim_timer_op(state),
+        }
+    } else {
+        let (x, y, _, _) = state.strip_pos;
+        set_strip_alpha(state.strip_hwnd, x, y, alpha);
+        StripWindowOp::None {
+            strip_hwnd: state.strip_hwnd,
+            anim_timer: compute_anim_timer_op(state),
+        }
+    }
+}
+
+/// Lightweight 60fps tick for `TIMER_ANIM_ID`: only repaints the taskbar strip when a strip-level
+/// animation (`update_flash`, `hide_card_anim`, or `strip_fade`) is active; otherwise advances
+/// hover card open/close or toast progress directly with near-zero CPU.
+fn tick_animations_ui() {
+    let strip_anim_active = try_with_state(|s| {
+        s.update_flash_started_at.is_some()
+            || s.hide_card_anim.is_some()
+            || !matches!(s.strip_fade, StripFadeAnim::Idle)
+    })
+    .unwrap_or(false);
+
+    if strip_anim_active {
+        sync_and_paint_strip_ui();
+        return;
+    }
+
+    let timer_op = try_with_state(|s| {
+        if s.toast.is_some() {
+            update_active_tooltip(s);
+        } else if let Some(ref mut tip) = s.tooltip {
+            tip.tick_animation();
+        }
+        (s.strip_hwnd, compute_anim_timer_op(s))
+    });
+    if let Some((hwnd, op)) = timer_op {
+        apply_anim_timer_op(hwnd, op);
+    }
 }
 
 fn sync_and_paint_strip_ui() {
@@ -844,15 +1044,24 @@ fn sync_and_paint_strip_ui() {
 
         let Some(metrics) = query_taskbar() else {
             log_status_if_changed(state, "hidden (Shell_TrayWnd unavailable)".to_string());
-            clear_hover_card_state(state);
-            if state.strip_visible {
-                state.strip_visible = false;
-                return StripWindowOp::Hide(state.strip_hwnd);
-            }
-            return StripWindowOp::None;
+            return begin_or_step_strip_hide(state);
         };
         TRAY_HWND_RAW.store(metrics.tray_hwnd.0 as isize, Ordering::Release);
         state.metrics = Some(metrics);
+
+        // Advance active hide-card collapse animation; once complete, remove the item cleanly.
+        let mut collapsing_target: Option<(ProviderKind, String, f32)> = None;
+        if let Some(ref anim) = state.hide_card_anim {
+            let t = (anim.started_at.elapsed().as_secs_f32() * 1000.0 / HIDE_CARD_ANIM_MS)
+                .clamp(0.0, 1.0);
+            if t >= 1.0 {
+                let done = state.hide_card_anim.take().unwrap();
+                state.shared.remove_item(done.provider, &done.account_id);
+            } else {
+                let keep_frac = 1.0 - ease_in_out_cubic(t);
+                collapsing_target = Some((anim.provider, anim.account_id.clone(), keep_frac));
+            }
+        }
 
         let (snapshot, loading) = state.shared.get();
         let theme = effective_theme(snapshot.theme_mode, metrics.theme);
@@ -876,17 +1085,12 @@ fn sync_and_paint_strip_ui() {
                 "fullscreen app active"
             };
             log_status_if_changed(state, format!("hidden ({reason})"));
-            clear_hover_card_state(state);
-            if state.strip_visible {
-                state.strip_visible = false;
-                return StripWindowOp::Hide(state.strip_hwnd);
-            }
-            return StripWindowOp::None;
+            return begin_or_step_strip_hide(state);
         }
 
         let (stable_right_px, stable_avail_dip) = state.strip_anchor.resolve(&metrics);
-        let layout = compute_strip_layout(&snapshot, stable_avail_dip, loading);
-        if matches!(layout.mode, StripMode::Hidden) {
+        let base_layout = compute_strip_layout(&snapshot, stable_avail_dip, loading);
+        if matches!(base_layout.mode, StripMode::Hidden) {
             log_status_if_changed(
                 state,
                 format!(
@@ -899,14 +1103,25 @@ fn sync_and_paint_strip_ui() {
                     metrics.notify_rect.right,
                 ),
             );
-            state.strip_layout = Some(layout);
-            clear_hover_card_state(state);
-            if state.strip_visible {
-                state.strip_visible = false;
-                return StripWindowOp::Hide(state.strip_hwnd);
-            }
-            return StripWindowOp::None;
+            state.strip_layout = Some(base_layout);
+            return begin_or_step_strip_hide(state);
         }
+
+        // Apply smooth hide-collapse width interpolation if a card is currently collapsing.
+        let collapsing_pill: Option<(usize, f32)> =
+            collapsing_target.and_then(|(prov, acc_id, keep)| {
+                snapshot
+                    .items
+                    .iter()
+                    .position(|it| {
+                        it.provider == prov && it.account_id.eq_ignore_ascii_case(&acc_id)
+                    })
+                    .map(|idx| (idx, keep))
+            });
+        let layout = match collapsing_pill {
+            Some((idx, keep)) => apply_collapse_to_layout(&base_layout, idx, keep),
+            None => base_layout,
+        };
 
         let width_px = (layout.width_dip * metrics.scale).ceil() as i32;
         let height_px = (layout.height_dip * metrics.scale).ceil() as i32;
@@ -945,9 +1160,29 @@ fn sync_and_paint_strip_ui() {
             ),
         );
 
-        // Start the one-shot first-card "Update complete" animation as soon as the first real card
-        // is visible on the taskbar, and stop the 60fps animation timer the instant it completes.
-        let mut anim_timer = AnimTimerOp::None;
+        // Smooth 180ms fade-in whenever the strip transitions from hidden (or closing) to visible.
+        let need_show = !state.strip_visible;
+        if need_show || matches!(state.strip_fade, StripFadeAnim::Closing { .. }) {
+            state.strip_fade = StripFadeAnim::Opening {
+                started_at: Instant::now(),
+            };
+        }
+        let strip_alpha = match state.strip_fade {
+            StripFadeAnim::Idle => 255u8,
+            StripFadeAnim::Opening { started_at } => {
+                let t = (started_at.elapsed().as_secs_f32() * 1000.0 / STRIP_FADE_IN_MS)
+                    .clamp(0.0, 1.0);
+                let alpha = (ease_out_cubic(t) * 255.0).round().clamp(1.0, 255.0) as u8;
+                if t >= 1.0 {
+                    state.strip_fade = StripFadeAnim::Idle;
+                }
+                alpha
+            }
+            StripFadeAnim::Closing { .. } => 255u8,
+        };
+        state.strip_alpha = strip_alpha;
+
+        // Start the one-shot "Update complete" animation as soon as the first real card is visible.
         let has_first_card = matches!(
             &layout.mode,
             StripMode::Pills {
@@ -959,7 +1194,6 @@ fn sync_and_paint_strip_ui() {
         if state.update_flash_pending && has_first_card {
             state.update_flash_pending = false;
             state.update_flash_started_at = Some(Instant::now());
-            anim_timer = AnimTimerOp::Start;
         }
         let update_flash = if let Some(started) = state.update_flash_started_at {
             let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -967,7 +1201,6 @@ fn sync_and_paint_strip_ui() {
                 Some(frame) => Some(frame),
                 None => {
                     state.update_flash_started_at = None;
-                    anim_timer = AnimTimerOp::Stop;
                     None
                 }
             }
@@ -997,30 +1230,43 @@ fn sync_and_paint_strip_ui() {
             forced_contrast_backdrop,
             update_flash,
             drag_state,
+            strip_alpha,
+            collapsing_pill,
         ) {
             log::warn!("render_strip failed: {e}");
         }
         state.strip_layout = Some(layout);
-
-        let need_show = !state.strip_visible;
         state.strip_visible = true;
 
         update_active_tooltip(state);
+        if let Some(ref mut tip) = state.tooltip {
+            tip.tick_animation();
+        }
+        let anim_timer = compute_anim_timer_op(state);
 
         StripWindowOp::Show {
             strip_hwnd: state.strip_hwnd,
             need_show,
             anim_timer,
         }
-    })
-    .unwrap_or(StripWindowOp::None);
+    });
 
     // Perform `ShowWindow` / `SetWindowPos` / timer changes strictly outside any `STATE` borrow
     // so synchronous Win32 messages never collide with `RefCell`.
+    let Some(op) = op else { return };
     match op {
-        StripWindowOp::None => {}
-        StripWindowOp::Hide(strip_hwnd) => {
+        StripWindowOp::None {
+            strip_hwnd,
+            anim_timer,
+        } => {
+            apply_anim_timer_op(strip_hwnd, anim_timer);
+        }
+        StripWindowOp::Hide {
+            strip_hwnd,
+            anim_timer,
+        } => {
             STRIP_VISIBLE_FLAG.store(false, Ordering::Release);
+            apply_anim_timer_op(strip_hwnd, anim_timer);
             // SAFETY: hides our own strip window.
             unsafe {
                 let _ = ShowWindow(strip_hwnd, SW_HIDE);
@@ -1038,21 +1284,7 @@ fn sync_and_paint_strip_ui() {
                     let _ = ShowWindow(strip_hwnd, SW_SHOWNOACTIVATE);
                 }
             }
-            match anim_timer {
-                AnimTimerOp::None => {}
-                AnimTimerOp::Start => {
-                    // SAFETY: 60fps timer on our own HWND for the ~1.5s post-update flash.
-                    unsafe {
-                        SetTimer(Some(strip_hwnd), TIMER_ANIM_ID, TIMER_ANIM_MS, None);
-                    }
-                }
-                AnimTimerOp::Stop => {
-                    // SAFETY: stops the animation timer once the flash completes.
-                    unsafe {
-                        let _ = KillTimer(Some(strip_hwnd), TIMER_ANIM_ID);
-                    }
-                }
-            }
+            apply_anim_timer_op(strip_hwnd, anim_timer);
             ensure_strip_above_tray_now();
         }
     }
@@ -1170,6 +1402,13 @@ fn now_epoch_ms() -> u64 {
 fn hide_target_with_toast(target: HideTarget, anchor: Option<RECT>) {
     let (provider, account_id, title, until_ms) = target;
     let remaining = format_remaining(until_ms.saturating_sub(now_epoch_ms()));
+    try_with_state(|s| {
+        s.hide_card_anim = Some(HideCardAnim {
+            provider,
+            account_id: account_id.clone(),
+            started_at: Instant::now(),
+        });
+    });
     hide_card_until_reset_ui(provider, account_id, until_ms);
     let strip_hwnd_raw = STRIP_HWND_RAW.load(Ordering::Acquire);
     if strip_hwnd_raw != 0 {
@@ -1179,6 +1418,7 @@ fn hide_target_with_toast(target: HideTarget, anchor: Option<RECT>) {
             anchor,
         );
     }
+    sync_and_paint_strip_ui();
 }
 
 enum StripClickAction {
@@ -1224,8 +1464,12 @@ unsafe extern "system" fn strip_wnd_proc(
     }
 
     match msg {
-        WM_TIMER if wparam.0 == TIMER_SYNC_ID || wparam.0 == TIMER_ANIM_ID => {
+        WM_TIMER if wparam.0 == TIMER_SYNC_ID => {
             sync_and_paint_strip_ui();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_ANIM_ID => {
+            tick_animations_ui();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_ZORDER_ID => {
@@ -1321,7 +1565,7 @@ unsafe extern "system" fn strip_wnd_proc(
                     }
                 }
                 if s.hover_dismiss_at.is_none_or(|t| Instant::now() >= t) {
-                    clear_hover_card_state(s);
+                    clear_hover_card_state_smooth(s);
                     (true, true)
                 } else {
                     (false, false)
@@ -1348,10 +1592,10 @@ unsafe extern "system" fn strip_wnd_proc(
         }
         WM_APP_SNAPSHOT => {
             sync_and_paint_strip_ui();
-            try_with_state(|s| {
+            let toast_started = try_with_state(|s| {
                 let resets = s.shared.take_early_resets();
                 if resets.is_empty() {
-                    return;
+                    return false;
                 }
                 let text = match resets.as_slice() {
                     [only] => format!("{only} reset early — back on taskbar"),
@@ -1372,10 +1616,16 @@ unsafe extern "system" fn strip_wnd_proc(
                 s.toast = Some(ToastNotice {
                     text,
                     anchor,
-                    expires_at: Instant::now() + Duration::from_millis(4200),
+                    started_at: Instant::now(),
+                    duration_ms: EARLY_RESET_TOAST_MS,
                 });
                 update_active_tooltip(s);
-            });
+                true
+            })
+            .unwrap_or(false);
+            if toast_started {
+                sync_anim_timer_ui();
+            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -1389,10 +1639,12 @@ unsafe extern "system" fn strip_wnd_proc(
                     s.toast = Some(ToastNotice {
                         text,
                         anchor,
-                        expires_at: Instant::now() + TOAST_DURATION,
+                        started_at: Instant::now(),
+                        duration_ms: TOAST_DURATION_MS,
                     });
                     update_active_tooltip(s);
                 });
+                sync_anim_timer_ui();
             }
             LRESULT(0)
         }
@@ -1482,14 +1734,13 @@ unsafe extern "system" fn strip_wnd_proc(
                         let _ = KillTimer(Some(hwnd), TIMER_HOVER_CLOSE_ID);
                         try_with_state(clear_hover_card_state);
                         hide_target_with_toast((provider, account_id, title, until_ms), anchor);
-                        sync_and_paint_strip_ui();
                     }
                     HoverCardAction::CopyOpenCodeKey(email) => {
                         copy_opencode_key(email, anchor);
                     }
                     HoverCardAction::OpenCursor => {
                         let _ = KillTimer(Some(hwnd), TIMER_HOVER_CLOSE_ID);
-                        try_with_state(clear_hover_card_state);
+                        try_with_state(clear_hover_card_state_smooth);
                         open_cursor_and_watch_ui();
                         sync_and_paint_strip_ui();
                     }
@@ -2656,6 +2907,10 @@ pub fn run_ui(
                 drag_target_slot: None,
                 fullscreen_debounce: fullscreen::Debounce::default(),
                 strip_visible: false,
+                strip_fade: StripFadeAnim::Idle,
+                strip_alpha: 255,
+                hide_card_anim: None,
+                anim_timer_running: false,
                 toast: None,
                 update_flash_pending: just_updated,
                 update_flash_started_at: None,

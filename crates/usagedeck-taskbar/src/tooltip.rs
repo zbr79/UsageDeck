@@ -12,6 +12,7 @@ use crate::icons::IconAtlas;
 use crate::layout::DipRect;
 use crate::taskbar::{TaskbarMetrics, TaskbarTheme};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::Instant;
 use usagedeck_core::sysmon::{format_memory_summary, SystemSnapshot};
 use usagedeck_core::view::{BarSeverity, BarView, ProviderItem, ProviderKind};
 use windows::core::{w, Result, PCWSTR};
@@ -88,13 +89,114 @@ pub enum HoverCardAction {
     SignInAntigravityCli,
 }
 
-// Compact toast / micro-tooltip layout constants.
-const TOOLTIP_MAX_TEXT_WIDTH_DIP: f32 = 340.0;
-const TOOLTIP_PAD_X_DIP: f32 = 10.0;
-const TOOLTIP_PAD_Y_DIP: f32 = 6.0;
-const TOOLTIP_RADIUS_DIP: f32 = 7.0;
-const TOOLTIP_GAP_DIP: f32 = 6.0;
-const TOOLTIP_MARGIN_DIP: f32 = 8.0;
+// Fluent Toast Notification layout & animation constants.
+const TOAST_MAX_TEXT_WIDTH_DIP: f32 = 340.0;
+const TOAST_PAD_X_DIP: f32 = 12.0;
+const TOAST_PAD_Y_DIP: f32 = 8.0;
+const TOAST_ICON_DIP: f32 = 18.0;
+const TOAST_ICON_GAP_DIP: f32 = 8.0;
+const TOAST_RADIUS_DIP: f32 = 9.0;
+const TOAST_GAP_DIP: f32 = 10.0;
+const TOAST_MARGIN_DIP: f32 = 8.0;
+const TOAST_PROGRESS_H_DIP: f32 = 2.0;
+const TOAST_ENTER_MS: u64 = 160;
+const TOAST_EXIT_MS: u64 = 180;
+
+// Smooth hover card open/close animation timings.
+const CARD_OPEN_ANIM_MS: f32 = 160.0;
+const CARD_CLOSE_ANIM_MS: f32 = 120.0;
+const CARD_OPEN_SLIDE_DIP: f32 = 6.0;
+const CARD_CLOSE_SLIDE_DIP: f32 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Reset,
+    Hidden,
+    Warn,
+    Info,
+}
+
+/// Classify a toast notification message into a semantic tone + icon badge.
+pub fn classify_toast_tone(text: &str) -> ToastTone {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("reset early") || lower.contains("back on taskbar") {
+        ToastTone::Reset
+    } else if lower.contains("hidden until reset") {
+        ToastTone::Hidden
+    } else if lower.contains("failed")
+        || lower.contains("could not")
+        || lower.contains("couldn't")
+        || lower.contains("error")
+        || lower.contains("expired")
+    {
+        ToastTone::Warn
+    } else if lower.contains("copied")
+        || lower.contains("updated")
+        || lower.contains("saved")
+        || lower.contains("complete")
+    {
+        ToastTone::Success
+    } else {
+        ToastTone::Info
+    }
+}
+
+/// Per-frame animation state for an active toast notification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToastAnimFrame {
+    /// Overall opacity (`0.0..=1.0`).
+    pub alpha: f32,
+    /// Vertical slide offset in DIPs (positive = lower/entering, negative = gently floating out).
+    pub slide_y_dip: f32,
+    /// Remaining countdown progress (`1.0` -> `0.0`) rendered as a thin bottom accent bar.
+    pub progress_remaining: f32,
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn ease_in_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    c * c * c
+}
+
+/// Compute the 60fps animation frame for a toast with total lifetime `total_ms` at `elapsed_ms`.
+/// Returns `None` once the toast has completely faded out.
+pub fn compute_toast_frame(elapsed_ms: u64, total_ms: u64) -> Option<ToastAnimFrame> {
+    let total = total_ms.max(TOAST_ENTER_MS + TOAST_EXIT_MS + 100);
+    if elapsed_ms >= total {
+        return None;
+    }
+    let exit_start = total.saturating_sub(TOAST_EXIT_MS);
+    let progress_remaining = 1.0 - (elapsed_ms as f32 / total as f32).clamp(0.0, 1.0);
+
+    if elapsed_ms < TOAST_ENTER_MS {
+        let t = elapsed_ms as f32 / TOAST_ENTER_MS as f32;
+        let e = ease_out_cubic(t);
+        Some(ToastAnimFrame {
+            alpha: e,
+            slide_y_dip: (1.0 - e) * 7.0,
+            progress_remaining,
+        })
+    } else if elapsed_ms < exit_start {
+        Some(ToastAnimFrame {
+            alpha: 1.0,
+            slide_y_dip: 0.0,
+            progress_remaining,
+        })
+    } else {
+        let t = (elapsed_ms - exit_start) as f32 / TOAST_EXIT_MS as f32;
+        let e = ease_in_cubic(t);
+        Some(ToastAnimFrame {
+            alpha: (1.0 - e).clamp(0.0, 1.0),
+            slide_y_dip: -e * 3.5,
+            progress_remaining,
+        })
+    }
+}
 
 // Rich Fluent Hover Detail Card layout constants.
 const CARD_WIDTH_DIP: f32 = 352.0;
@@ -668,13 +770,6 @@ unsafe extern "system" fn tooltip_wnd_proc(
 
 #[derive(PartialEq)]
 enum TooltipCacheKey {
-    Compact {
-        text: String,
-        anchor_cx: i32,
-        anchor_top: i32,
-        dpi: u32,
-        theme: TaskbarTheme,
-    },
     ProviderCard {
         item: Box<ProviderItem>,
         anchor_cx: i32,
@@ -754,12 +849,31 @@ struct CardLayout<'a> {
     buttons: Vec<HoverCardButton>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PopupAnim {
+    Idle,
+    Opening {
+        started: Instant,
+        base_x: i32,
+        base_y: i32,
+        slide_px: i32,
+    },
+    Closing {
+        started: Instant,
+        base_x: i32,
+        base_y: i32,
+        slide_px: i32,
+        start_alpha: u8,
+    },
+}
+
 /// Native Win32/Direct2D hover popup anchored above taskbar pills.
 pub struct TooltipWindow {
     hwnd: HWND,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     fmt_compact: IDWriteTextFormat,
+    fmt_toast_icon: IDWriteTextFormat,
     fmt_icon_fallback: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
     fmt_subtitle: IDWriteTextFormat,
@@ -780,6 +894,9 @@ pub struct TooltipWindow {
     card_scale: f32,
     card_buttons: Vec<HoverCardButton>,
     hovered_button: Option<HoverCardAction>,
+    anim: PopupAnim,
+    current_alpha: u8,
+    last_origin_px: (i32, i32),
 }
 
 impl TooltipWindow {
@@ -793,10 +910,18 @@ impl TooltipWindow {
             let fmt_compact = make_text_format(
                 &dwrite,
                 w!("Segoe UI"),
-                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 11.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
+            )?;
+            let fmt_toast_icon = make_text_format(
+                &dwrite,
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_BOLD,
+                10.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
             )?;
             let fmt_icon_fallback = make_text_format(
                 &dwrite,
@@ -935,6 +1060,7 @@ impl TooltipWindow {
                 d2d,
                 dwrite,
                 fmt_compact,
+                fmt_toast_icon,
                 fmt_icon_fallback,
                 fmt_title,
                 fmt_subtitle,
@@ -955,6 +1081,9 @@ impl TooltipWindow {
                 card_scale: 1.0,
                 card_buttons: Vec::new(),
                 hovered_button: None,
+                anim: PopupAnim::Idle,
+                current_alpha: 255,
+                last_origin_px: (0, 0),
             })
         }
     }
@@ -995,17 +1124,114 @@ impl TooltipWindow {
         }
     }
 
-    /// Show or update a compact toast / micro-tooltip above `anchor_rect_px` (physical screen
+    /// True while the hover card is playing an open or close fade/slide animation.
+    pub fn is_animating(&self) -> bool {
+        !matches!(self.anim, PopupAnim::Idle)
+    }
+
+    /// Advance the active hover card open/close animation by one frame using GPU-composited
+    /// `UpdateLayeredWindow` alpha & Y-offset updates. Returns `true` if animation is still active.
+    pub fn tick_animation(&mut self) -> bool {
+        match self.anim {
+            PopupAnim::Idle => false,
+            PopupAnim::Opening {
+                started,
+                base_x,
+                base_y,
+                slide_px,
+            } => {
+                let t =
+                    (started.elapsed().as_secs_f32() * 1000.0 / CARD_OPEN_ANIM_MS).clamp(0.0, 1.0);
+                let eased = ease_out_cubic(t);
+                let alpha = (eased * 255.0).round().clamp(1.0, 255.0) as u8;
+                let y = base_y + ((1.0 - eased) * slide_px as f32).round() as i32;
+                self.apply_layered_alpha_pos(base_x, y, alpha);
+                self.current_alpha = alpha;
+                if t >= 1.0 {
+                    self.anim = PopupAnim::Idle;
+                    false
+                } else {
+                    true
+                }
+            }
+            PopupAnim::Closing {
+                started,
+                base_x,
+                base_y,
+                slide_px,
+                start_alpha,
+            } => {
+                let t =
+                    (started.elapsed().as_secs_f32() * 1000.0 / CARD_CLOSE_ANIM_MS).clamp(0.0, 1.0);
+                let eased = ease_in_cubic(t);
+                let alpha = ((1.0 - eased) * f32::from(start_alpha))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let y = base_y + (eased * slide_px as f32).round() as i32;
+                if t >= 1.0 || alpha == 0 {
+                    self.hide();
+                    false
+                } else {
+                    self.apply_layered_alpha_pos(base_x, y, alpha);
+                    self.current_alpha = alpha;
+                    true
+                }
+            }
+        }
+    }
+
+    fn current_y_offset_px(&self) -> i32 {
+        match self.anim {
+            PopupAnim::Opening {
+                started, slide_px, ..
+            } => {
+                let t =
+                    (started.elapsed().as_secs_f32() * 1000.0 / CARD_OPEN_ANIM_MS).clamp(0.0, 1.0);
+                ((1.0 - ease_out_cubic(t)) * slide_px as f32).round() as i32
+            }
+            PopupAnim::Idle | PopupAnim::Closing { .. } => 0,
+        }
+    }
+
+    fn apply_layered_alpha_pos(&self, x: i32, y: i32, alpha: u8) {
+        if !self.visible {
+            return;
+        }
+        let pt_dst = POINT { x, y };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: updates only position and master alpha of our already-committed layered HWND.
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&pt_dst),
+                None,
+                None,
+                None,
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+
+    /// Show or update an animated Fluent Toast Notification above `anchor_rect_px` (physical screen
     /// pixels) in the active `theme` without stealing focus.
-    pub fn show(
+    pub fn show_toast_frame(
         &mut self,
         text: &str,
         anchor_rect_px: RECT,
         metrics: &TaskbarMetrics,
         theme: TaskbarTheme,
+        frame: ToastAnimFrame,
     ) {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || frame.alpha <= 0.005 {
             self.hide();
             return;
         }
@@ -1015,26 +1241,22 @@ impl TooltipWindow {
         self.card_rect_px = None;
         self.card_buttons.clear();
         self.hovered_button = None;
+        self.anim = PopupAnim::Idle;
+        self.last_key = None;
 
         let anchor_cx = (anchor_rect_px.left + anchor_rect_px.right) / 2;
         let anchor_top = anchor_rect_px.top.min(metrics.tray_rect.top);
-        let key = TooltipCacheKey::Compact {
-            text: trimmed.to_string(),
-            anchor_cx,
-            anchor_top,
-            dpi: metrics.dpi,
-            theme,
-        };
-        if self.visible && self.last_key.as_ref() == Some(&key) {
-            return;
+        let alpha = (frame.alpha * 255.0).round().clamp(1.0, 255.0) as u8;
+        match self.paint_toast(trimmed, anchor_cx, anchor_top, metrics, theme, frame, alpha) {
+            Ok((x, y)) => {
+                self.current_alpha = alpha;
+                self.last_origin_px = (x, y);
+                self.reveal_topmost();
+            }
+            Err(e) => {
+                log::warn!("toast render failed: {e}");
+            }
         }
-
-        if let Err(e) = self.paint_compact(trimmed, anchor_cx, anchor_top, metrics, theme) {
-            log::warn!("tooltip render failed: {e}");
-            return;
-        }
-        self.last_key = Some(key);
-        self.reveal_topmost();
     }
 
     /// Show or update the interactive Windows 11 Fluent Hover Card for `item` anchored cleanly
@@ -1065,7 +1287,9 @@ impl TooltipWindow {
             footer_style,
             hovered_button: self.hovered_button.clone(),
         };
+        let was_closing = matches!(self.anim, PopupAnim::Closing { .. });
         if self.visible
+            && !was_closing
             && TOOLTIP_INTERACTIVE.load(Ordering::Acquire)
             && self.last_key.as_ref() == Some(&key)
         {
@@ -1082,6 +1306,15 @@ impl TooltipWindow {
             }
         };
 
+        let animate_open =
+            !self.visible || was_closing || !TOOLTIP_INTERACTIVE.load(Ordering::Acquire);
+        let slide_px = (CARD_OPEN_SLIDE_DIP * metrics.scale).round() as i32;
+        let (render_alpha, render_y_off) = if animate_open {
+            (1u8, slide_px)
+        } else {
+            (self.current_alpha, self.current_y_offset_px())
+        };
+
         let card_rect_px = match self.paint_card(
             item,
             icons,
@@ -1092,6 +1325,8 @@ impl TooltipWindow {
             theme,
             &pal,
             self.hovered_button.as_ref(),
+            render_alpha,
+            render_y_off,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -1104,6 +1339,24 @@ impl TooltipWindow {
         self.card_scale = metrics.scale;
         self.card_buttons = layout.buttons;
         self.last_key = Some(key);
+        self.last_origin_px = (card_rect_px.left, card_rect_px.top);
+        self.current_alpha = render_alpha;
+        if animate_open {
+            self.anim = PopupAnim::Opening {
+                started: Instant::now(),
+                base_x: card_rect_px.left,
+                base_y: card_rect_px.top,
+                slide_px,
+            };
+        } else if let PopupAnim::Opening {
+            ref mut base_x,
+            ref mut base_y,
+            ..
+        } = self.anim
+        {
+            *base_x = card_rect_px.left;
+            *base_y = card_rect_px.top;
+        }
         self.reveal_topmost();
     }
 
@@ -1129,12 +1382,23 @@ impl TooltipWindow {
             skin,
             hovered_button: self.hovered_button.clone(),
         };
+        let was_closing = matches!(self.anim, PopupAnim::Closing { .. });
         if self.visible
+            && !was_closing
             && TOOLTIP_INTERACTIVE.load(Ordering::Acquire)
             && self.last_key.as_ref() == Some(&key)
         {
             return;
         }
+
+        let animate_open =
+            !self.visible || was_closing || !TOOLTIP_INTERACTIVE.load(Ordering::Acquire);
+        let slide_px = (CARD_OPEN_SLIDE_DIP * metrics.scale).round() as i32;
+        let (render_alpha, render_y_off) = if animate_open {
+            (1u8, slide_px)
+        } else {
+            (self.current_alpha, self.current_y_offset_px())
+        };
 
         let pal = HoverPalette::for_theme(theme);
         let (card_rect_px, buttons) = match self.paint_system_card(
@@ -1145,6 +1409,8 @@ impl TooltipWindow {
             theme,
             &pal,
             self.hovered_button.as_ref(),
+            render_alpha,
+            render_y_off,
         ) {
             Ok(res) => res,
             Err(e) => {
@@ -1157,10 +1423,56 @@ impl TooltipWindow {
         self.card_scale = metrics.scale;
         self.card_buttons = buttons;
         self.last_key = Some(key);
+        self.last_origin_px = (card_rect_px.left, card_rect_px.top);
+        self.current_alpha = render_alpha;
+        if animate_open {
+            self.anim = PopupAnim::Opening {
+                started: Instant::now(),
+                base_x: card_rect_px.left,
+                base_y: card_rect_px.top,
+                slide_px,
+            };
+        } else if let PopupAnim::Opening {
+            ref mut base_x,
+            ref mut base_y,
+            ..
+        } = self.anim
+        {
+            *base_x = card_rect_px.left;
+            *base_y = card_rect_px.top;
+        }
         self.reveal_topmost();
     }
 
-    /// Hide the tooltip or hover card if currently visible.
+    /// Begin a smooth 120ms fade-out + downward glide if an interactive hover card is visible.
+    /// Clicks pass through immediately while fading out.
+    pub fn begin_hide(&mut self) {
+        TOOLTIP_INTERACTIVE.store(false, Ordering::Release);
+        TOOLTIP_OVER_BUTTON.store(false, Ordering::Release);
+        TOOLTIP_TRACKING_LEAVE.store(false, Ordering::Release);
+        self.card_rect_px = None;
+        self.card_buttons.clear();
+        self.hovered_button = None;
+        if !self.visible {
+            self.anim = PopupAnim::Idle;
+            self.last_key = None;
+            return;
+        }
+        if matches!(self.anim, PopupAnim::Closing { .. }) {
+            return;
+        }
+        let (base_x, base_y) = self.last_origin_px;
+        let slide_px = (CARD_CLOSE_SLIDE_DIP * self.card_scale.max(0.5)).round() as i32;
+        self.anim = PopupAnim::Closing {
+            started: Instant::now(),
+            base_x,
+            base_y,
+            slide_px,
+            start_alpha: self.current_alpha.max(1),
+        };
+    }
+
+    /// Immediately hide the tooltip or hover card without animation (for quit, context menus, etc.).
     pub fn hide(&mut self) {
         TOOLTIP_INTERACTIVE.store(false, Ordering::Release);
         TOOLTIP_OVER_BUTTON.store(false, Ordering::Release);
@@ -1168,6 +1480,8 @@ impl TooltipWindow {
         self.card_rect_px = None;
         self.card_buttons.clear();
         self.hovered_button = None;
+        self.anim = PopupAnim::Idle;
+        self.current_alpha = 255;
         if self.visible {
             // SAFETY: hides our own tooltip HWND.
             unsafe {
@@ -1257,6 +1571,7 @@ impl TooltipWindow {
         origin: (i32, i32),
         size: (i32, i32),
         dpi: u32,
+        source_alpha: u8,
         paint: impl FnOnce(&ID2D1DCRenderTarget) -> Result<()>,
     ) -> Result<()> {
         let (x, y) = origin;
@@ -1330,7 +1645,7 @@ impl TooltipWindow {
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
-                    SourceConstantAlpha: 255,
+                    SourceConstantAlpha: source_alpha,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 UpdateLayeredWindow(
@@ -1356,63 +1671,160 @@ impl TooltipWindow {
         }
     }
 
-    fn paint_compact(
+    #[allow(clippy::too_many_arguments)]
+    fn paint_toast(
         &self,
         text: &str,
         anchor_cx: i32,
         anchor_top: i32,
         metrics: &TaskbarMetrics,
         theme: TaskbarTheme,
-    ) -> Result<()> {
+        frame: ToastAnimFrame,
+        source_alpha: u8,
+    ) -> Result<(i32, i32)> {
         let (raw_w, raw_h) =
-            self.measure_text(text, &self.fmt_compact, TOOLTIP_MAX_TEXT_WIDTH_DIP, 160.0)?;
-        let text_w_dip = raw_w.clamp(24.0, TOOLTIP_MAX_TEXT_WIDTH_DIP).ceil();
-        let text_h_dip = raw_h.clamp(14.0, 140.0).ceil();
+            self.measure_text(text, &self.fmt_compact, TOAST_MAX_TEXT_WIDTH_DIP, 120.0)?;
+        let text_w_dip = raw_w.clamp(32.0, TOAST_MAX_TEXT_WIDTH_DIP).ceil();
+        let text_h_dip = raw_h.clamp(16.0, 90.0).ceil();
 
-        let box_w_dip = text_w_dip + TOOLTIP_PAD_X_DIP * 2.0 + 2.0;
-        let box_h_dip = text_h_dip + TOOLTIP_PAD_Y_DIP * 2.0 + 2.0;
+        let body_h = text_h_dip.max(TOAST_ICON_DIP);
+        let box_w_dip =
+            TOAST_PAD_X_DIP * 2.0 + TOAST_ICON_DIP + TOAST_ICON_GAP_DIP + text_w_dip + 2.0;
+        let box_h_dip = TOAST_PAD_Y_DIP * 2.0 + body_h + TOAST_PROGRESS_H_DIP + 2.0;
         let width_px = (box_w_dip * metrics.scale).ceil() as i32;
         let height_px = (box_h_dip * metrics.scale).ceil() as i32;
         if width_px <= 0 || height_px <= 0 {
-            return Ok(());
+            return Ok((0, 0));
         }
 
-        let margin_px = (TOOLTIP_MARGIN_DIP * metrics.scale).round() as i32;
-        let gap_px = (TOOLTIP_GAP_DIP * metrics.scale).round() as i32;
+        let margin_px = (TOAST_MARGIN_DIP * metrics.scale).round() as i32;
+        let gap_px = (TOAST_GAP_DIP * metrics.scale).round() as i32;
+        let slide_px = (frame.slide_y_dip * metrics.scale).round() as i32;
         let min_x = metrics.monitor_rect.left + margin_px;
         let max_x = (metrics.monitor_rect.right - width_px - margin_px).max(min_x);
         let x = (anchor_cx - width_px / 2).clamp(min_x, max_x);
         let min_y = metrics.monitor_rect.top + margin_px;
         let max_y = (metrics.monitor_rect.bottom - height_px - margin_px).max(min_y);
-        let y = (anchor_top - gap_px - height_px).clamp(min_y, max_y);
+        let y = (anchor_top - gap_px - height_px + slide_px).clamp(min_y, max_y);
 
         let pal = HoverPalette::for_theme(theme);
+        let dark = theme == TaskbarTheme::Dark;
+        let tone = classify_toast_tone(text);
+        let (tone_color, glyph) = match tone {
+            ToastTone::Success => (pal.ok, "✓"),
+            ToastTone::Reset => (pal.ok, "↺"),
+            ToastTone::Hidden => (pal.purple, "◷"),
+            ToastTone::Warn => (pal.warn, "!"),
+            ToastTone::Info => (pal.accent, "i"),
+        };
 
-        self.commit_layered((x, y), (width_px, height_px), metrics.dpi, |rt| {
-            let inset = if pal.is_gemini_gem { 0.75 } else { 0.5 };
-            let outer = DipRect {
-                x: inset,
-                y: inset,
-                w: box_w_dip - inset * 2.0,
-                h: box_h_dip - inset * 2.0,
-            };
-            fill_rounded(rt, outer, TOOLTIP_RADIUS_DIP, pal.card_bg)?;
-            stroke_rounded(
-                rt,
-                outer,
-                TOOLTIP_RADIUS_DIP,
-                if pal.is_gemini_gem { 1.25 } else { 1.0 },
-                pal.card_border,
-            )?;
+        self.commit_layered(
+            (x, y),
+            (width_px, height_px),
+            metrics.dpi,
+            source_alpha,
+            |rt| {
+                let stroke_w = 1.25f32;
+                let inset = stroke_w * 0.5;
+                let outer = DipRect {
+                    x: inset,
+                    y: inset,
+                    w: box_w_dip - stroke_w,
+                    h: box_h_dip - stroke_w,
+                };
 
-            let text_rect = DipRect {
-                x: TOOLTIP_PAD_X_DIP + 1.0,
-                y: TOOLTIP_PAD_Y_DIP + 1.0,
-                w: (box_w_dip - TOOLTIP_PAD_X_DIP * 2.0 - 2.0).max(1.0),
-                h: (box_h_dip - TOOLTIP_PAD_Y_DIP * 2.0 - 2.0).max(1.0),
-            };
-            draw_text(rt, text, &self.fmt_compact, text_rect, pal.text_primary)
-        })
+                // Deep glass surface + subtle tone wash + crisp glowing border.
+                fill_rounded(rt, outer, TOAST_RADIUS_DIP, pal.card_bg)?;
+                fill_rounded(
+                    rt,
+                    outer,
+                    TOAST_RADIUS_DIP,
+                    with_alpha(tone_color, if dark { 0.085 } else { 0.055 }),
+                )?;
+                stroke_rounded(
+                    rt,
+                    outer,
+                    TOAST_RADIUS_DIP,
+                    stroke_w,
+                    with_alpha(tone_color, if dark { 0.52 } else { 0.42 }),
+                )?;
+
+                // Circular tone icon badge on the left.
+                let content_y = TOAST_PAD_Y_DIP;
+                let badge_rect = DipRect {
+                    x: TOAST_PAD_X_DIP,
+                    y: content_y + (body_h - TOAST_ICON_DIP) * 0.5,
+                    w: TOAST_ICON_DIP,
+                    h: TOAST_ICON_DIP,
+                };
+                fill_rounded(
+                    rt,
+                    badge_rect,
+                    TOAST_ICON_DIP * 0.5,
+                    with_alpha(tone_color, if dark { 0.22 } else { 0.16 }),
+                )?;
+                stroke_rounded(
+                    rt,
+                    badge_rect,
+                    TOAST_ICON_DIP * 0.5,
+                    1.0,
+                    with_alpha(tone_color, if dark { 0.55 } else { 0.45 }),
+                )?;
+                draw_text(
+                    rt,
+                    glyph,
+                    &self.fmt_toast_icon,
+                    DipRect {
+                        y: badge_rect.y - 0.5,
+                        ..badge_rect
+                    },
+                    tone_color,
+                )?;
+
+                // Crisp SemiBold toast message.
+                let text_x = badge_rect.x + badge_rect.w + TOAST_ICON_GAP_DIP;
+                let text_rect = DipRect {
+                    x: text_x,
+                    y: content_y + (body_h - text_h_dip) * 0.5,
+                    w: (box_w_dip - TOAST_PAD_X_DIP - text_x).max(1.0),
+                    h: text_h_dip,
+                };
+                draw_text(rt, text, &self.fmt_compact, text_rect, pal.text_primary)?;
+
+                // Thin animated countdown progress bar along the bottom edge.
+                if frame.progress_remaining > 0.01 {
+                    let track_inset = TOAST_PAD_X_DIP;
+                    let max_bar_w = (box_w_dip - track_inset * 2.0).max(8.0);
+                    let bar_w = max_bar_w * frame.progress_remaining.clamp(0.0, 1.0);
+                    let bar_y = box_h_dip - TOAST_PROGRESS_H_DIP - 2.0;
+                    fill_rounded(
+                        rt,
+                        DipRect {
+                            x: track_inset,
+                            y: bar_y,
+                            w: max_bar_w,
+                            h: TOAST_PROGRESS_H_DIP,
+                        },
+                        TOAST_PROGRESS_H_DIP * 0.5,
+                        with_alpha(tone_color, if dark { 0.14 } else { 0.12 }),
+                    )?;
+                    fill_rounded(
+                        rt,
+                        DipRect {
+                            x: track_inset,
+                            y: bar_y,
+                            w: bar_w,
+                            h: TOAST_PROGRESS_H_DIP,
+                        },
+                        TOAST_PROGRESS_H_DIP * 0.5,
+                        with_alpha(tone_color, if dark { 0.85 } else { 0.78 }),
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+
+        Ok((x, y))
     }
 
     fn measure_card<'a>(
@@ -1851,6 +2263,8 @@ impl TooltipWindow {
         theme: TaskbarTheme,
         pal: &HoverPalette,
         hovered_button: Option<&HoverCardAction>,
+        source_alpha: u8,
+        y_offset_px: i32,
     ) -> Result<RECT> {
         let width_px = (layout.card_w_dip * metrics.scale).ceil() as i32;
         let height_px = (layout.card_h_dip * metrics.scale).ceil() as i32;
@@ -1867,256 +2281,262 @@ impl TooltipWindow {
         let max_y = (metrics.monitor_rect.bottom - height_px - margin_px).max(min_y);
         let y = (anchor_top - gap_px - height_px).clamp(min_y, max_y);
 
-        self.commit_layered((x, y), (width_px, height_px), metrics.dpi, |rt| {
-            // Whole-card surface + subtle status wash + full continuous rounded border
-            // (red card when run out, amber when auth-expired, emerald glass in Gemini Gem).
-            let dark = theme == TaskbarTheme::Dark;
-            let (card_tint, card_border, stroke_w) = if item.exhausted {
-                (
-                    Some(with_alpha(pal.danger, if dark { 0.11 } else { 0.065 })),
-                    with_alpha(pal.danger, if dark { 0.68 } else { 0.54 }),
-                    1.25,
-                )
-            } else if item.auth_expired {
-                (
-                    Some(with_alpha(pal.warn, if dark { 0.08 } else { 0.05 })),
-                    with_alpha(pal.warn, if dark { 0.58 } else { 0.46 }),
-                    1.25,
-                )
-            } else if pal.is_gemini_gem {
-                (
-                    Some(with_alpha(pal.accent, if dark { 0.04 } else { 0.025 })),
-                    pal.card_border,
-                    1.25,
-                )
-            } else {
-                (None, pal.card_border, 1.0)
-            };
-            let inset = stroke_w * 0.5;
-            let outer = DipRect {
-                x: inset,
-                y: inset,
-                w: layout.card_w_dip - stroke_w,
-                h: layout.card_h_dip - stroke_w,
-            };
-            fill_rounded(rt, outer, CARD_RADIUS_DIP, pal.card_bg)?;
-            if let Some(tint) = card_tint {
-                fill_rounded(rt, outer, CARD_RADIUS_DIP, tint)?;
-            }
-            stroke_rounded(rt, outer, CARD_RADIUS_DIP, stroke_w, card_border)?;
+        self.commit_layered(
+            (x, y + y_offset_px),
+            (width_px, height_px),
+            metrics.dpi,
+            source_alpha,
+            |rt| {
+                // Whole-card surface + subtle status wash + full continuous rounded border
+                // (red card when run out, amber when auth-expired, emerald glass in Gemini Gem).
+                let dark = theme == TaskbarTheme::Dark;
+                let (card_tint, card_border, stroke_w) = if item.exhausted {
+                    (
+                        Some(with_alpha(pal.danger, if dark { 0.11 } else { 0.065 })),
+                        with_alpha(pal.danger, if dark { 0.68 } else { 0.54 }),
+                        1.25,
+                    )
+                } else if item.auth_expired {
+                    (
+                        Some(with_alpha(pal.warn, if dark { 0.08 } else { 0.05 })),
+                        with_alpha(pal.warn, if dark { 0.58 } else { 0.46 }),
+                        1.25,
+                    )
+                } else if pal.is_gemini_gem {
+                    (
+                        Some(with_alpha(pal.accent, if dark { 0.04 } else { 0.025 })),
+                        pal.card_border,
+                        1.25,
+                    )
+                } else {
+                    (None, pal.card_border, 1.0)
+                };
+                let inset = stroke_w * 0.5;
+                let outer = DipRect {
+                    x: inset,
+                    y: inset,
+                    w: layout.card_w_dip - stroke_w,
+                    h: layout.card_h_dip - stroke_w,
+                };
+                fill_rounded(rt, outer, CARD_RADIUS_DIP, pal.card_bg)?;
+                if let Some(tint) = card_tint {
+                    fill_rounded(rt, outer, CARD_RADIUS_DIP, tint)?;
+                }
+                stroke_rounded(rt, outer, CARD_RADIUS_DIP, stroke_w, card_border)?;
 
-            // 1. Header Row: 20x20 provider icon (or colored fallback), title, subtitle, badges.
-            let light_surface = theme == TaskbarTheme::Light;
-            if !icons.draw_provider(
-                rt,
-                item.provider,
-                to_d2d_rect(layout.icon_rect),
-                light_surface,
-            ) {
-                let (glyph, bg, fg) = provider_badge_style(item.provider, theme);
-                fill_rounded(rt, layout.icon_rect, 5.0, bg)?;
-                draw_text(rt, glyph, &self.fmt_icon_fallback, layout.icon_rect, fg)?;
-            }
+                // 1. Header Row: 20x20 provider icon (or colored fallback), title, subtitle, badges.
+                let light_surface = theme == TaskbarTheme::Light;
+                if !icons.draw_provider(
+                    rt,
+                    item.provider,
+                    to_d2d_rect(layout.icon_rect),
+                    light_surface,
+                ) {
+                    let (glyph, bg, fg) = provider_badge_style(item.provider, theme);
+                    fill_rounded(rt, layout.icon_rect, 5.0, bg)?;
+                    draw_text(rt, glyph, &self.fmt_icon_fallback, layout.icon_rect, fg)?;
+                }
 
-            draw_text(
-                rt,
-                &layout.title_text,
-                &self.fmt_title,
-                layout.title_rect,
-                pal.text_primary,
-            )?;
-            if let Some((ref sub_text, sub_rect)) = layout.subtitle {
-                draw_text(rt, sub_text, &self.fmt_subtitle, sub_rect, pal.text_muted)?;
-            }
-            for badge in &layout.badges {
-                fill_rounded(rt, badge.rect, BADGE_RADIUS_DIP, badge.bg)?;
-                stroke_rounded(rt, badge.rect, BADGE_RADIUS_DIP, 1.0, badge.border)?;
-                draw_text(rt, &badge.text, &self.fmt_badge, badge.rect, badge.fg)?;
-            }
-
-            // 2. Usage Bars Section.
-            let pct_x = layout.content_x + layout.content_w - BAR_PCT_W_DIP;
-            for mb in &layout.bars {
-                // Top metadata row: friendly label | reset info | bold percentage.
                 draw_text(
                     rt,
-                    &mb.label,
-                    &self.fmt_bar_label,
-                    DipRect {
-                        x: layout.content_x,
-                        y: mb.y,
-                        w: mb.label_w,
-                        h: BAR_META_H_DIP,
-                    },
+                    &layout.title_text,
+                    &self.fmt_title,
+                    layout.title_rect,
                     pal.text_primary,
                 )?;
-
-                if let Some(ref reset_text) = mb.reset_text {
-                    let reset_x = layout.content_x + mb.label_w + 7.0;
-                    let reset_w = (pct_x - 6.0 - reset_x).max(0.0);
-                    if reset_w >= 16.0 {
-                        draw_text(
-                            rt,
-                            reset_text,
-                            &self.fmt_bar_reset,
-                            DipRect {
-                                x: reset_x,
-                                y: mb.y,
-                                w: reset_w,
-                                h: BAR_META_H_DIP,
-                            },
-                            pal.text_muted,
-                        )?;
-                    }
+                if let Some((ref sub_text, sub_rect)) = layout.subtitle {
+                    draw_text(rt, sub_text, &self.fmt_subtitle, sub_rect, pal.text_muted)?;
+                }
+                for badge in &layout.badges {
+                    fill_rounded(rt, badge.rect, BADGE_RADIUS_DIP, badge.bg)?;
+                    stroke_rounded(rt, badge.rect, BADGE_RADIUS_DIP, 1.0, badge.border)?;
+                    draw_text(rt, &badge.text, &self.fmt_badge, badge.rect, badge.fg)?;
                 }
 
-                let pct_label = mb.bar.percent_label();
-                draw_text(
-                    rt,
-                    &pct_label,
-                    &self.fmt_bar_pct,
-                    DipRect {
-                        x: pct_x,
-                        y: mb.y,
-                        w: BAR_PCT_W_DIP,
-                        h: BAR_META_H_DIP,
-                    },
-                    pal.percent_color(mb.bar.severity),
-                )?;
-
-                // Progress track + severity fill + optional Fable lighter right-end segment + pace tick.
-                let track_rect = DipRect {
-                    x: layout.content_x,
-                    y: mb.y + BAR_META_H_DIP + BAR_TRACK_GAP_DIP,
-                    w: layout.content_w,
-                    h: BAR_TRACK_H_DIP,
-                };
-                draw_card_bar_track(rt, track_rect, mb.bar, theme, pal)?;
-            }
-
-            // 3. Optional Footer Row: 1px horizontal divider hairline + left status caption.
-            if let Some(div_y) = layout.divider_y {
-                fill_rounded(
-                    rt,
-                    DipRect {
-                        x: layout.content_x,
-                        y: div_y,
-                        w: layout.content_w,
-                        h: 1.0,
-                    },
-                    0.5,
-                    pal.divider,
-                )?;
-            }
-
-            if !layout.footer_text.is_empty() && layout.footer_rect.w >= 28.0 {
-                let (footer_fmt, footer_color) = match layout.footer_style {
-                    FooterStyle::HintAccent => (&self.fmt_footer_bold, pal.accent),
-                    FooterStyle::HintOk => (&self.fmt_footer_bold, pal.ok),
-                    FooterStyle::HintDanger => (&self.fmt_footer_bold, pal.danger),
-                    FooterStyle::Muted => (&self.fmt_footer, pal.text_muted),
-                };
-                draw_text(
-                    rt,
-                    &layout.footer_text,
-                    footer_fmt,
-                    layout.footer_rect,
-                    footer_color,
-                )?;
-            }
-
-            let dark = theme == TaskbarTheme::Dark;
-            for btn in &layout.buttons {
-                let is_hovered = hovered_button == Some(&btn.action);
-                let (bg, border, fg) = match btn.tone {
-                    HoverButtonTone::Accent => (
-                        with_alpha(
-                            pal.accent,
-                            if is_hovered {
-                                if dark {
-                                    0.28
-                                } else {
-                                    0.22
-                                }
-                            } else if dark {
-                                0.16
-                            } else {
-                                0.12
-                            },
-                        ),
-                        with_alpha(
-                            pal.accent,
-                            if is_hovered {
-                                0.78
-                            } else if dark {
-                                0.48
-                            } else {
-                                0.40
-                            },
-                        ),
-                        if is_hovered && dark {
-                            pal.text_primary
-                        } else if !pal.is_gemini_gem {
-                            pal.accent
-                        } else if dark {
-                            rgba(94, 233, 181, 1.0)
-                        } else {
-                            rgba(0, 122, 85, 1.0)
-                        },
-                    ),
-                    HoverButtonTone::Neutral => (
-                        if is_hovered {
-                            if dark {
-                                rgba(255, 255, 255, 0.16)
-                            } else {
-                                rgba(0, 0, 0, 0.10)
-                            }
-                        } else {
-                            pal.badge_neutral_bg
-                        },
-                        if is_hovered {
-                            if dark {
-                                rgba(255, 255, 255, 0.28)
-                            } else {
-                                rgba(0, 0, 0, 0.22)
-                            }
-                        } else {
-                            pal.badge_neutral_border
+                // 2. Usage Bars Section.
+                let pct_x = layout.content_x + layout.content_w - BAR_PCT_W_DIP;
+                for mb in &layout.bars {
+                    // Top metadata row: friendly label | reset info | bold percentage.
+                    draw_text(
+                        rt,
+                        &mb.label,
+                        &self.fmt_bar_label,
+                        DipRect {
+                            x: layout.content_x,
+                            y: mb.y,
+                            w: mb.label_w,
+                            h: BAR_META_H_DIP,
                         },
                         pal.text_primary,
-                    ),
-                    HoverButtonTone::Danger => (
-                        with_alpha(pal.danger, if is_hovered { 0.28 } else { 0.16 }),
-                        with_alpha(pal.danger, if is_hovered { 0.70 } else { 0.38 }),
-                        if is_hovered && dark {
-                            pal.text_primary
-                        } else {
-                            pal.danger
+                    )?;
+
+                    if let Some(ref reset_text) = mb.reset_text {
+                        let reset_x = layout.content_x + mb.label_w + 7.0;
+                        let reset_w = (pct_x - 6.0 - reset_x).max(0.0);
+                        if reset_w >= 16.0 {
+                            draw_text(
+                                rt,
+                                reset_text,
+                                &self.fmt_bar_reset,
+                                DipRect {
+                                    x: reset_x,
+                                    y: mb.y,
+                                    w: reset_w,
+                                    h: BAR_META_H_DIP,
+                                },
+                                pal.text_muted,
+                            )?;
+                        }
+                    }
+
+                    let pct_label = mb.bar.percent_label();
+                    draw_text(
+                        rt,
+                        &pct_label,
+                        &self.fmt_bar_pct,
+                        DipRect {
+                            x: pct_x,
+                            y: mb.y,
+                            w: BAR_PCT_W_DIP,
+                            h: BAR_META_H_DIP,
                         },
-                    ),
-                    HoverButtonTone::Warn => (
-                        with_alpha(pal.warn, if is_hovered { 0.28 } else { 0.16 }),
-                        with_alpha(pal.warn, if is_hovered { 0.70 } else { 0.38 }),
-                        if is_hovered && dark {
-                            pal.text_primary
-                        } else {
-                            pal.warn
-                        },
-                    ),
-                };
-                fill_rounded(rt, btn.rect, FOOTER_BTN_RADIUS_DIP, bg)?;
-                stroke_rounded(rt, btn.rect, FOOTER_BTN_RADIUS_DIP, 1.0, border)?;
-                if matches!(
-                    btn.action,
-                    HoverCardAction::OpenSettings(_) | HoverCardAction::OpenWidgetSettings
-                ) {
-                    draw_gear_icon(rt, self.fmt_gear.as_ref(), btn.rect, fg)?;
-                } else {
-                    draw_text(rt, &btn.label, &self.fmt_button, btn.rect, fg)?;
+                        pal.percent_color(mb.bar.severity),
+                    )?;
+
+                    // Progress track + severity fill + optional Fable lighter right-end segment + pace tick.
+                    let track_rect = DipRect {
+                        x: layout.content_x,
+                        y: mb.y + BAR_META_H_DIP + BAR_TRACK_GAP_DIP,
+                        w: layout.content_w,
+                        h: BAR_TRACK_H_DIP,
+                    };
+                    draw_card_bar_track(rt, track_rect, mb.bar, theme, pal)?;
                 }
-            }
-            Ok(())
-        })?;
+
+                // 3. Optional Footer Row: 1px horizontal divider hairline + left status caption.
+                if let Some(div_y) = layout.divider_y {
+                    fill_rounded(
+                        rt,
+                        DipRect {
+                            x: layout.content_x,
+                            y: div_y,
+                            w: layout.content_w,
+                            h: 1.0,
+                        },
+                        0.5,
+                        pal.divider,
+                    )?;
+                }
+
+                if !layout.footer_text.is_empty() && layout.footer_rect.w >= 28.0 {
+                    let (footer_fmt, footer_color) = match layout.footer_style {
+                        FooterStyle::HintAccent => (&self.fmt_footer_bold, pal.accent),
+                        FooterStyle::HintOk => (&self.fmt_footer_bold, pal.ok),
+                        FooterStyle::HintDanger => (&self.fmt_footer_bold, pal.danger),
+                        FooterStyle::Muted => (&self.fmt_footer, pal.text_muted),
+                    };
+                    draw_text(
+                        rt,
+                        &layout.footer_text,
+                        footer_fmt,
+                        layout.footer_rect,
+                        footer_color,
+                    )?;
+                }
+
+                let dark = theme == TaskbarTheme::Dark;
+                for btn in &layout.buttons {
+                    let is_hovered = hovered_button == Some(&btn.action);
+                    let (bg, border, fg) = match btn.tone {
+                        HoverButtonTone::Accent => (
+                            with_alpha(
+                                pal.accent,
+                                if is_hovered {
+                                    if dark {
+                                        0.28
+                                    } else {
+                                        0.22
+                                    }
+                                } else if dark {
+                                    0.16
+                                } else {
+                                    0.12
+                                },
+                            ),
+                            with_alpha(
+                                pal.accent,
+                                if is_hovered {
+                                    0.78
+                                } else if dark {
+                                    0.48
+                                } else {
+                                    0.40
+                                },
+                            ),
+                            if is_hovered && dark {
+                                pal.text_primary
+                            } else if !pal.is_gemini_gem {
+                                pal.accent
+                            } else if dark {
+                                rgba(94, 233, 181, 1.0)
+                            } else {
+                                rgba(0, 122, 85, 1.0)
+                            },
+                        ),
+                        HoverButtonTone::Neutral => (
+                            if is_hovered {
+                                if dark {
+                                    rgba(255, 255, 255, 0.16)
+                                } else {
+                                    rgba(0, 0, 0, 0.10)
+                                }
+                            } else {
+                                pal.badge_neutral_bg
+                            },
+                            if is_hovered {
+                                if dark {
+                                    rgba(255, 255, 255, 0.28)
+                                } else {
+                                    rgba(0, 0, 0, 0.22)
+                                }
+                            } else {
+                                pal.badge_neutral_border
+                            },
+                            pal.text_primary,
+                        ),
+                        HoverButtonTone::Danger => (
+                            with_alpha(pal.danger, if is_hovered { 0.28 } else { 0.16 }),
+                            with_alpha(pal.danger, if is_hovered { 0.70 } else { 0.38 }),
+                            if is_hovered && dark {
+                                pal.text_primary
+                            } else {
+                                pal.danger
+                            },
+                        ),
+                        HoverButtonTone::Warn => (
+                            with_alpha(pal.warn, if is_hovered { 0.28 } else { 0.16 }),
+                            with_alpha(pal.warn, if is_hovered { 0.70 } else { 0.38 }),
+                            if is_hovered && dark {
+                                pal.text_primary
+                            } else {
+                                pal.warn
+                            },
+                        ),
+                    };
+                    fill_rounded(rt, btn.rect, FOOTER_BTN_RADIUS_DIP, bg)?;
+                    stroke_rounded(rt, btn.rect, FOOTER_BTN_RADIUS_DIP, 1.0, border)?;
+                    if matches!(
+                        btn.action,
+                        HoverCardAction::OpenSettings(_) | HoverCardAction::OpenWidgetSettings
+                    ) {
+                        draw_gear_icon(rt, self.fmt_gear.as_ref(), btn.rect, fg)?;
+                    } else {
+                        draw_text(rt, &btn.label, &self.fmt_button, btn.rect, fg)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
 
         Ok(RECT {
             left: x,
@@ -2136,6 +2556,8 @@ impl TooltipWindow {
         theme: TaskbarTheme,
         pal: &HoverPalette,
         hovered_button: Option<&HoverCardAction>,
+        source_alpha: u8,
+        y_offset_px: i32,
     ) -> Result<(RECT, Vec<HoverCardButton>)> {
         const SYS_CARD_W_DIP: f32 = 500.0;
         const COL_GAP_DIP: f32 = 10.0;
@@ -2270,370 +2692,377 @@ impl TooltipWindow {
         let dark = theme == TaskbarTheme::Dark;
         let mem_summary = format_memory_summary(sys.memory_used_bytes, sys.memory_total_bytes);
 
-        self.commit_layered((x, y), (width_px, height_px), metrics.dpi, |rt| {
-            // Whole-card surface + subtle status wash + full continuous rounded border
-            // (red card on critical CPU/RAM load, amber on high load, emerald glass in Gemini Gem).
-            let peak_load = cpu_total.max(mem_total_pct);
-            let (card_tint, card_border, stroke_w) = if peak_load >= 90.0 {
-                (
-                    Some(with_alpha(pal.danger, if dark { 0.11 } else { 0.065 })),
-                    with_alpha(pal.danger, if dark { 0.68 } else { 0.54 }),
-                    1.25,
-                )
-            } else if peak_load >= 75.0 {
-                (
-                    Some(with_alpha(pal.warn, if dark { 0.08 } else { 0.05 })),
-                    with_alpha(pal.warn, if dark { 0.58 } else { 0.46 }),
-                    1.25,
-                )
-            } else if pal.is_gemini_gem {
-                (
-                    Some(with_alpha(pal.accent, if dark { 0.04 } else { 0.025 })),
-                    pal.card_border,
-                    1.25,
-                )
-            } else {
-                (None, pal.card_border, 1.0)
-            };
-            let inset = stroke_w * 0.5;
-            let outer = DipRect {
-                x: inset,
-                y: inset,
-                w: card_w_dip - stroke_w,
-                h: card_h_dip - stroke_w,
-            };
-            fill_rounded(rt, outer, CARD_RADIUS_DIP, pal.card_bg)?;
-            if let Some(tint) = card_tint {
-                fill_rounded(rt, outer, CARD_RADIUS_DIP, tint)?;
-            }
-            stroke_rounded(rt, outer, CARD_RADIUS_DIP, stroke_w, card_border)?;
-
-            // 1. Header: rounded PC badge, "System", top-right Settings button.
-            let (icon_bg, icon_border, icon_fg) = HoverPalette::tinted_pill(pal.accent, theme);
-            fill_rounded(rt, icon_rect, 5.0, icon_bg)?;
-            stroke_rounded(rt, icon_rect, 5.0, 1.0, icon_border)?;
-            draw_text(rt, "PC", &self.fmt_badge, icon_rect, icon_fg)?;
-
-            draw_text(
-                rt,
-                title_text,
-                &self.fmt_title,
-                title_rect,
-                pal.text_primary,
-            )?;
-
-            // Distinct color themes: CPU uses Emerald/Amber/Red; Memory uses Sky-Cyan/Amber/Red
-            // so you can tell CPU vs Memory apart instantly without reading labels.
-            let cpu_sev = system_load_severity(cpu_total);
-            let cpu_tone = pal.severity_color(cpu_sev);
-            let ram_base = if dark {
-                rgba(56, 189, 248, 1.0) // luminous sky-cyan
-            } else {
-                rgba(2, 132, 199, 1.0) // crisp sky-600
-            };
-            let mem_sev = system_load_severity(mem_total_pct);
-            let mem_tone = match mem_sev {
-                BarSeverity::Danger => pal.danger,
-                BarSeverity::Warn => pal.warn,
-                _ => ram_base,
-            };
-
-            let sub_bg = if dark {
-                rgba(255, 255, 255, 0.032)
-            } else {
-                rgba(15, 23, 42, 0.028)
-            };
-
-            let draw_metric_panel = |panel_rect: DipRect,
-                                     tag: &str,
-                                     subtitle: &str,
-                                     total_pct: f64,
-                                     tone: D2D1_COLOR_F,
-                                     sev: BarSeverity,
-                                     rows: &[(String, f64, bool)],
-                                     empty_text: &str|
-             -> Result<()> {
-                let border_alpha = if dark { 0.24 } else { 0.22 };
-                fill_rounded(rt, panel_rect, PANEL_RADIUS, sub_bg)?;
-                stroke_rounded(
-                    rt,
-                    panel_rect,
-                    PANEL_RADIUS,
-                    1.0,
-                    with_alpha(tone, border_alpha),
-                )?;
-
-                let ix = panel_rect.x + PANEL_PAD_X;
-                let iw = (panel_rect.w - PANEL_PAD_X * 2.0).max(80.0);
-                let hdr_y = panel_rect.y + PANEL_PAD_Y;
-
-                // Tag pill (`CPU` / `RAM`) + subtitle + bold right-aligned total %.
-                let tag_w = 34.0;
-                let tag_rect = DipRect {
-                    x: ix,
-                    y: hdr_y + 1.0,
-                    w: tag_w,
-                    h: PANEL_HDR_H - 2.0,
+        self.commit_layered(
+            (x, y + y_offset_px),
+            (width_px, height_px),
+            metrics.dpi,
+            source_alpha,
+            |rt| {
+                // Whole-card surface + subtle status wash + full continuous rounded border
+                // (red card on critical CPU/RAM load, amber on high load, emerald glass in Gemini Gem).
+                let peak_load = cpu_total.max(mem_total_pct);
+                let (card_tint, card_border, stroke_w) = if peak_load >= 90.0 {
+                    (
+                        Some(with_alpha(pal.danger, if dark { 0.11 } else { 0.065 })),
+                        with_alpha(pal.danger, if dark { 0.68 } else { 0.54 }),
+                        1.25,
+                    )
+                } else if peak_load >= 75.0 {
+                    (
+                        Some(with_alpha(pal.warn, if dark { 0.08 } else { 0.05 })),
+                        with_alpha(pal.warn, if dark { 0.58 } else { 0.46 }),
+                        1.25,
+                    )
+                } else if pal.is_gemini_gem {
+                    (
+                        Some(with_alpha(pal.accent, if dark { 0.04 } else { 0.025 })),
+                        pal.card_border,
+                        1.25,
+                    )
+                } else {
+                    (None, pal.card_border, 1.0)
                 };
-                let (t_bg, t_border, t_fg) = HoverPalette::tinted_pill(tone, theme);
-                fill_rounded(rt, tag_rect, 4.5, t_bg)?;
-                stroke_rounded(rt, tag_rect, 4.5, 1.0, t_border)?;
-                draw_text(rt, tag, &self.fmt_badge, tag_rect, t_fg)?;
+                let inset = stroke_w * 0.5;
+                let outer = DipRect {
+                    x: inset,
+                    y: inset,
+                    w: card_w_dip - stroke_w,
+                    h: card_h_dip - stroke_w,
+                };
+                fill_rounded(rt, outer, CARD_RADIUS_DIP, pal.card_bg)?;
+                if let Some(tint) = card_tint {
+                    fill_rounded(rt, outer, CARD_RADIUS_DIP, tint)?;
+                }
+                stroke_rounded(rt, outer, CARD_RADIUS_DIP, stroke_w, card_border)?;
 
-                let pct_x = ix + iw - VAL_W;
-                let sub_x = ix + tag_w + 6.0;
-                let sub_w = (pct_x - 4.0 - sub_x).max(20.0);
+                // 1. Header: rounded PC badge, "System", top-right Settings button.
+                let (icon_bg, icon_border, icon_fg) = HoverPalette::tinted_pill(pal.accent, theme);
+                fill_rounded(rt, icon_rect, 5.0, icon_bg)?;
+                stroke_rounded(rt, icon_rect, 5.0, 1.0, icon_border)?;
+                draw_text(rt, "PC", &self.fmt_badge, icon_rect, icon_fg)?;
+
                 draw_text(
                     rt,
-                    subtitle,
-                    &self.fmt_section_cap,
-                    DipRect {
-                        x: sub_x,
-                        y: hdr_y + 3.0,
-                        w: sub_w,
-                        h: PANEL_HDR_H - 4.0,
-                    },
-                    pal.text_muted,
+                    title_text,
+                    &self.fmt_title,
+                    title_rect,
+                    pal.text_primary,
                 )?;
 
-                let total_str = format!("{:.0}%", total_pct.round());
-                let total_fg = match sev {
+                // Distinct color themes: CPU uses Emerald/Amber/Red; Memory uses Sky-Cyan/Amber/Red
+                // so you can tell CPU vs Memory apart instantly without reading labels.
+                let cpu_sev = system_load_severity(cpu_total);
+                let cpu_tone = pal.severity_color(cpu_sev);
+                let ram_base = if dark {
+                    rgba(56, 189, 248, 1.0) // luminous sky-cyan
+                } else {
+                    rgba(2, 132, 199, 1.0) // crisp sky-600
+                };
+                let mem_sev = system_load_severity(mem_total_pct);
+                let mem_tone = match mem_sev {
                     BarSeverity::Danger => pal.danger,
                     BarSeverity::Warn => pal.warn,
-                    _ => pal.text_primary,
+                    _ => ram_base,
                 };
-                draw_text(
-                    rt,
-                    &total_str,
-                    &self.fmt_bar_pct,
-                    DipRect {
-                        x: pct_x,
-                        y: hdr_y + 1.0,
-                        w: VAL_W,
-                        h: PANEL_HDR_H - 2.0,
-                    },
-                    total_fg,
-                )?;
 
-                // Full-width total metric bar directly under its header.
-                let track = DipRect {
-                    x: ix,
-                    y: hdr_y + PANEL_HDR_H + PANEL_BAR_GAP,
-                    w: iw,
-                    h: BAR_TRACK_H_DIP,
+                let sub_bg = if dark {
+                    rgba(255, 255, 255, 0.032)
+                } else {
+                    rgba(15, 23, 42, 0.028)
                 };
-                fill_rounded(rt, track, BAR_TRACK_RADIUS_DIP, pal.track_bg)?;
-                let fill_w = (track.w * (total_pct as f32 / 100.0)).clamp(0.0, track.w);
-                if fill_w > 0.5 {
-                    fill_rounded(
+
+                let draw_metric_panel = |panel_rect: DipRect,
+                                         tag: &str,
+                                         subtitle: &str,
+                                         total_pct: f64,
+                                         tone: D2D1_COLOR_F,
+                                         sev: BarSeverity,
+                                         rows: &[(String, f64, bool)],
+                                         empty_text: &str|
+                 -> Result<()> {
+                    let border_alpha = if dark { 0.24 } else { 0.22 };
+                    fill_rounded(rt, panel_rect, PANEL_RADIUS, sub_bg)?;
+                    stroke_rounded(
                         rt,
-                        DipRect {
-                            x: track.x,
-                            y: track.y,
-                            w: fill_w,
-                            h: track.h,
-                        },
-                        BAR_TRACK_RADIUS_DIP.min(fill_w * 0.5),
-                        tone,
+                        panel_rect,
+                        PANEL_RADIUS,
+                        1.0,
+                        with_alpha(tone, border_alpha),
                     )?;
-                }
 
-                // Hairline divider before per-app breakdown rows.
-                let div_y = track.y + track.h + PANEL_DIV_GAP;
-                fill_rounded(
-                    rt,
-                    DipRect {
+                    let ix = panel_rect.x + PANEL_PAD_X;
+                    let iw = (panel_rect.w - PANEL_PAD_X * 2.0).max(80.0);
+                    let hdr_y = panel_rect.y + PANEL_PAD_Y;
+
+                    // Tag pill (`CPU` / `RAM`) + subtitle + bold right-aligned total %.
+                    let tag_w = 34.0;
+                    let tag_rect = DipRect {
                         x: ix,
-                        y: div_y,
-                        w: iw,
-                        h: 1.0,
-                    },
-                    0.5,
-                    pal.divider,
-                )?;
+                        y: hdr_y + 1.0,
+                        w: tag_w,
+                        h: PANEL_HDR_H - 2.0,
+                    };
+                    let (t_bg, t_border, t_fg) = HoverPalette::tinted_pill(tone, theme);
+                    fill_rounded(rt, tag_rect, 4.5, t_bg)?;
+                    stroke_rounded(rt, tag_rect, 4.5, 1.0, t_border)?;
+                    draw_text(rt, tag, &self.fmt_badge, tag_rect, t_fg)?;
 
-                let rows_y = div_y + 1.0 + 6.0;
-                if rows.is_empty() {
+                    let pct_x = ix + iw - VAL_W;
+                    let sub_x = ix + tag_w + 6.0;
+                    let sub_w = (pct_x - 4.0 - sub_x).max(20.0);
                     draw_text(
                         rt,
-                        empty_text,
-                        &self.fmt_subtitle,
+                        subtitle,
+                        &self.fmt_section_cap,
                         DipRect {
-                            x: ix,
-                            y: rows_y,
-                            w: iw,
-                            h: PROC_ROW_H,
+                            x: sub_x,
+                            y: hdr_y + 3.0,
+                            w: sub_w,
+                            h: PANEL_HDR_H - 4.0,
                         },
                         pal.text_muted,
                     )?;
-                } else {
-                    let val_x = ix + iw - VAL_W;
-                    let bar_x = val_x - 6.0 - MINI_BAR_W;
-                    let name_w = (bar_x - 6.0 - ix).max(52.0);
-                    let denom = total_pct.max(1.0);
-                    for (idx, (label, pct, is_other)) in rows.iter().enumerate() {
-                        let row_y = rows_y + idx as f32 * PROC_ROW_H;
-                        let display = self.truncate_to_width(label, &self.fmt_proc_name, name_w);
-                        let name_fg = if *is_other {
-                            pal.text_muted
-                        } else {
-                            pal.text_primary
-                        };
-                        draw_text(
-                            rt,
-                            &display,
-                            &self.fmt_proc_name,
-                            DipRect {
-                                x: ix,
-                                y: row_y,
-                                w: name_w,
-                                h: PROC_ROW_H,
-                            },
-                            name_fg,
-                        )?;
 
-                        // Scale mini-bar relative to the panel's live total so top hogs stand out clearly.
-                        let frac = (*pct / denom).clamp(0.0, 1.0) as f32;
-                        let mini_track = DipRect {
-                            x: bar_x,
-                            y: row_y + (PROC_ROW_H - MINI_BAR_H) * 0.5,
-                            w: MINI_BAR_W,
-                            h: MINI_BAR_H,
-                        };
-                        fill_rounded(rt, mini_track, MINI_BAR_H * 0.5, pal.track_bg)?;
-                        let mini_fill = (mini_track.w * frac).clamp(0.0, mini_track.w);
-                        if mini_fill > 0.5 {
-                            let row_bar_col = if *is_other { pal.muted } else { tone };
-                            fill_rounded(
-                                rt,
-                                DipRect {
-                                    x: mini_track.x,
-                                    y: mini_track.y,
-                                    w: mini_fill,
-                                    h: mini_track.h,
-                                },
-                                (MINI_BAR_H * 0.5).min(mini_fill * 0.5),
-                                row_bar_col,
-                            )?;
-                        }
+                    let total_str = format!("{:.0}%", total_pct.round());
+                    let total_fg = match sev {
+                        BarSeverity::Danger => pal.danger,
+                        BarSeverity::Warn => pal.warn,
+                        _ => pal.text_primary,
+                    };
+                    draw_text(
+                        rt,
+                        &total_str,
+                        &self.fmt_bar_pct,
+                        DipRect {
+                            x: pct_x,
+                            y: hdr_y + 1.0,
+                            w: VAL_W,
+                            h: PANEL_HDR_H - 2.0,
+                        },
+                        total_fg,
+                    )?;
 
-                        let val_str = format_pct_share(*pct);
-                        let val_fg = if *is_other {
-                            pal.text_muted
-                        } else if *pct >= 30.0 {
-                            tone
-                        } else {
-                            pal.text_primary
-                        };
-                        draw_text(
+                    // Full-width total metric bar directly under its header.
+                    let track = DipRect {
+                        x: ix,
+                        y: hdr_y + PANEL_HDR_H + PANEL_BAR_GAP,
+                        w: iw,
+                        h: BAR_TRACK_H_DIP,
+                    };
+                    fill_rounded(rt, track, BAR_TRACK_RADIUS_DIP, pal.track_bg)?;
+                    let fill_w = (track.w * (total_pct as f32 / 100.0)).clamp(0.0, track.w);
+                    if fill_w > 0.5 {
+                        fill_rounded(
                             rt,
-                            &val_str,
-                            &self.fmt_proc_val,
                             DipRect {
-                                x: val_x,
-                                y: row_y,
-                                w: VAL_W,
-                                h: PROC_ROW_H,
+                                x: track.x,
+                                y: track.y,
+                                w: fill_w,
+                                h: track.h,
                             },
-                            val_fg,
+                            BAR_TRACK_RADIUS_DIP.min(fill_w * 0.5),
+                            tone,
                         )?;
                     }
-                }
-                Ok(())
-            };
 
-            let cpu_panel = DipRect {
-                x: content_x,
-                y: panels_y,
-                w: col_w,
-                h: panel_h,
-            };
-            let mem_panel = DipRect {
-                x: content_x + col_w + COL_GAP_DIP,
-                y: panels_y,
-                w: col_w,
-                h: panel_h,
-            };
-            let mem_sub = if mem_summary.is_empty() {
-                "Memory"
-            } else {
-                mem_summary.as_str()
-            };
+                    // Hairline divider before per-app breakdown rows.
+                    let div_y = track.y + track.h + PANEL_DIV_GAP;
+                    fill_rounded(
+                        rt,
+                        DipRect {
+                            x: ix,
+                            y: div_y,
+                            w: iw,
+                            h: 1.0,
+                        },
+                        0.5,
+                        pal.divider,
+                    )?;
 
-            draw_metric_panel(
-                cpu_panel,
-                "CPU",
-                "Processor",
-                cpu_total,
-                cpu_tone,
-                cpu_sev,
-                &cpu_rows,
-                "System idle",
-            )?;
-            draw_metric_panel(
-                mem_panel,
-                "RAM",
-                mem_sub,
-                mem_total_pct,
-                mem_tone,
-                mem_sev,
-                &mem_rows,
-                "No active apps",
-            )?;
+                    let rows_y = div_y + 1.0 + 6.0;
+                    if rows.is_empty() {
+                        draw_text(
+                            rt,
+                            empty_text,
+                            &self.fmt_subtitle,
+                            DipRect {
+                                x: ix,
+                                y: rows_y,
+                                w: iw,
+                                h: PROC_ROW_H,
+                            },
+                            pal.text_muted,
+                        )?;
+                    } else {
+                        let val_x = ix + iw - VAL_W;
+                        let bar_x = val_x - 6.0 - MINI_BAR_W;
+                        let name_w = (bar_x - 6.0 - ix).max(52.0);
+                        let denom = total_pct.max(1.0);
+                        for (idx, (label, pct, is_other)) in rows.iter().enumerate() {
+                            let row_y = rows_y + idx as f32 * PROC_ROW_H;
+                            let display =
+                                self.truncate_to_width(label, &self.fmt_proc_name, name_w);
+                            let name_fg = if *is_other {
+                                pal.text_muted
+                            } else {
+                                pal.text_primary
+                            };
+                            draw_text(
+                                rt,
+                                &display,
+                                &self.fmt_proc_name,
+                                DipRect {
+                                    x: ix,
+                                    y: row_y,
+                                    w: name_w,
+                                    h: PROC_ROW_H,
+                                },
+                                name_fg,
+                            )?;
 
-            // Top-right Settings gear button — follows the card's status color (red/yellow/accent).
-            let (btn_tone, btn_fg_rest) = if peak_load >= 90.0 {
-                (pal.danger, pal.danger)
-            } else if peak_load >= 75.0 {
-                (pal.warn, pal.warn)
-            } else {
-                let accent_fg = if !pal.is_gemini_gem {
-                    pal.accent
-                } else if dark {
-                    rgba(94, 233, 181, 1.0)
-                } else {
-                    rgba(0, 122, 85, 1.0)
-                };
-                (pal.accent, accent_fg)
-            };
-            for btn in &buttons {
-                let is_hovered = hovered_button == Some(&btn.action);
-                let bg = with_alpha(
-                    btn_tone,
-                    if is_hovered {
-                        if dark {
-                            0.28
-                        } else {
-                            0.22
+                            // Scale mini-bar relative to the panel's live total so top hogs stand out clearly.
+                            let frac = (*pct / denom).clamp(0.0, 1.0) as f32;
+                            let mini_track = DipRect {
+                                x: bar_x,
+                                y: row_y + (PROC_ROW_H - MINI_BAR_H) * 0.5,
+                                w: MINI_BAR_W,
+                                h: MINI_BAR_H,
+                            };
+                            fill_rounded(rt, mini_track, MINI_BAR_H * 0.5, pal.track_bg)?;
+                            let mini_fill = (mini_track.w * frac).clamp(0.0, mini_track.w);
+                            if mini_fill > 0.5 {
+                                let row_bar_col = if *is_other { pal.muted } else { tone };
+                                fill_rounded(
+                                    rt,
+                                    DipRect {
+                                        x: mini_track.x,
+                                        y: mini_track.y,
+                                        w: mini_fill,
+                                        h: mini_track.h,
+                                    },
+                                    (MINI_BAR_H * 0.5).min(mini_fill * 0.5),
+                                    row_bar_col,
+                                )?;
+                            }
+
+                            let val_str = format_pct_share(*pct);
+                            let val_fg = if *is_other {
+                                pal.text_muted
+                            } else if *pct >= 30.0 {
+                                tone
+                            } else {
+                                pal.text_primary
+                            };
+                            draw_text(
+                                rt,
+                                &val_str,
+                                &self.fmt_proc_val,
+                                DipRect {
+                                    x: val_x,
+                                    y: row_y,
+                                    w: VAL_W,
+                                    h: PROC_ROW_H,
+                                },
+                                val_fg,
+                            )?;
                         }
-                    } else if dark {
-                        0.16
-                    } else {
-                        0.12
-                    },
-                );
-                let border = with_alpha(
-                    btn_tone,
-                    if is_hovered {
-                        0.78
-                    } else if dark {
-                        0.48
-                    } else {
-                        0.40
-                    },
-                );
-                let fg = if is_hovered && dark {
-                    pal.text_primary
-                } else {
-                    btn_fg_rest
+                    }
+                    Ok(())
                 };
-                fill_rounded(rt, btn.rect, FOOTER_BTN_RADIUS_DIP, bg)?;
-                stroke_rounded(rt, btn.rect, FOOTER_BTN_RADIUS_DIP, 1.0, border)?;
-                draw_gear_icon(rt, self.fmt_gear.as_ref(), btn.rect, fg)?;
-            }
 
-            Ok(())
-        })?;
+                let cpu_panel = DipRect {
+                    x: content_x,
+                    y: panels_y,
+                    w: col_w,
+                    h: panel_h,
+                };
+                let mem_panel = DipRect {
+                    x: content_x + col_w + COL_GAP_DIP,
+                    y: panels_y,
+                    w: col_w,
+                    h: panel_h,
+                };
+                let mem_sub = if mem_summary.is_empty() {
+                    "Memory"
+                } else {
+                    mem_summary.as_str()
+                };
+
+                draw_metric_panel(
+                    cpu_panel,
+                    "CPU",
+                    "Processor",
+                    cpu_total,
+                    cpu_tone,
+                    cpu_sev,
+                    &cpu_rows,
+                    "System idle",
+                )?;
+                draw_metric_panel(
+                    mem_panel,
+                    "RAM",
+                    mem_sub,
+                    mem_total_pct,
+                    mem_tone,
+                    mem_sev,
+                    &mem_rows,
+                    "No active apps",
+                )?;
+
+                // Top-right Settings gear button — follows the card's status color (red/yellow/accent).
+                let (btn_tone, btn_fg_rest) = if peak_load >= 90.0 {
+                    (pal.danger, pal.danger)
+                } else if peak_load >= 75.0 {
+                    (pal.warn, pal.warn)
+                } else {
+                    let accent_fg = if !pal.is_gemini_gem {
+                        pal.accent
+                    } else if dark {
+                        rgba(94, 233, 181, 1.0)
+                    } else {
+                        rgba(0, 122, 85, 1.0)
+                    };
+                    (pal.accent, accent_fg)
+                };
+                for btn in &buttons {
+                    let is_hovered = hovered_button == Some(&btn.action);
+                    let bg = with_alpha(
+                        btn_tone,
+                        if is_hovered {
+                            if dark {
+                                0.28
+                            } else {
+                                0.22
+                            }
+                        } else if dark {
+                            0.16
+                        } else {
+                            0.12
+                        },
+                    );
+                    let border = with_alpha(
+                        btn_tone,
+                        if is_hovered {
+                            0.78
+                        } else if dark {
+                            0.48
+                        } else {
+                            0.40
+                        },
+                    );
+                    let fg = if is_hovered && dark {
+                        pal.text_primary
+                    } else {
+                        btn_fg_rest
+                    };
+                    fill_rounded(rt, btn.rect, FOOTER_BTN_RADIUS_DIP, bg)?;
+                    stroke_rounded(rt, btn.rect, FOOTER_BTN_RADIUS_DIP, 1.0, border)?;
+                    draw_gear_icon(rt, self.fmt_gear.as_ref(), btn.rect, fg)?;
+                }
+
+                Ok(())
+            },
+        )?;
 
         Ok((
             RECT {
@@ -2913,5 +3342,53 @@ mod tests {
         assert_eq!(choose_provider_card_width_dip(4, 400.0, 1920.0), 352.0);
         // Respects narrow monitors cleanly.
         assert_eq!(choose_provider_card_width_dip(4, 300.0, 260.0), 244.0);
+    }
+
+    #[test]
+    fn toast_tones_classify_messages_cleanly() {
+        assert_eq!(
+            classify_toast_tone("Codex reset early — back on taskbar"),
+            ToastTone::Reset
+        );
+        assert_eq!(
+            classify_toast_tone("Codex hidden until reset (6d 0h)"),
+            ToastTone::Hidden
+        );
+        assert_eq!(classify_toast_tone("Key copied"), ToastTone::Success);
+        assert_eq!(
+            classify_toast_tone("Diagnostics copied"),
+            ToastTone::Success
+        );
+        assert_eq!(classify_toast_tone("Copy failed"), ToastTone::Warn);
+        assert_eq!(
+            classify_toast_tone("Could not open Cursor"),
+            ToastTone::Warn
+        );
+        assert_eq!(classify_toast_tone("Refreshing usage…"), ToastTone::Info);
+    }
+
+    #[test]
+    fn toast_frame_animates_enter_hold_exit_and_finishes() {
+        let total = 2400u64;
+        let enter_start = compute_toast_frame(0, total).unwrap();
+        assert_eq!(enter_start.alpha, 0.0);
+        assert!(enter_start.slide_y_dip > 6.0);
+        assert!((enter_start.progress_remaining - 1.0).abs() < 1e-4);
+
+        let enter_mid = compute_toast_frame(80, total).unwrap();
+        assert!(enter_mid.alpha > 0.5 && enter_mid.alpha < 1.0);
+        assert!(enter_mid.slide_y_dip > 0.0 && enter_mid.slide_y_dip < 7.0);
+
+        let hold = compute_toast_frame(1200, total).unwrap();
+        assert_eq!(hold.alpha, 1.0);
+        assert_eq!(hold.slide_y_dip, 0.0);
+        assert!((hold.progress_remaining - 0.5).abs() < 1e-4);
+
+        let exit_mid = compute_toast_frame(total - 90, total).unwrap();
+        assert!(exit_mid.alpha > 0.0 && exit_mid.alpha < 1.0);
+        assert!(exit_mid.slide_y_dip < 0.0);
+
+        assert!(compute_toast_frame(total, total).is_none());
+        assert!(compute_toast_frame(total + 500, total).is_none());
     }
 }

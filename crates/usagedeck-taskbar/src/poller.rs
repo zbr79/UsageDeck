@@ -152,6 +152,21 @@ impl SharedSnapshot {
         true
     }
 
+    /// Optimistically remove an item from the live taskbar snapshot once its hide-collapse
+    /// animation completes so it doesn't flash back while the background settings write finishes.
+    pub fn remove_item(&self, provider: ProviderKind, account_id: &str) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        let before = guard.items.len();
+        guard.items.retain(|it| {
+            !(it.provider == provider && it.account_id.eq_ignore_ascii_case(account_id))
+        });
+        let removed = guard.items.len() != before;
+        if removed {
+            guard.snoozed_count = guard.snoozed_count.saturating_add(1);
+        }
+        removed
+    }
+
     pub fn system_monitor_enabled(&self) -> bool {
         self.inner.lock().unwrap().system_monitor_enabled
     }

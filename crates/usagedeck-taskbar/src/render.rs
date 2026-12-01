@@ -8,7 +8,7 @@
 use crate::icons::IconAtlas;
 use crate::layout::{
     DipRect, FlyoutAction, FlyoutLayout, PillSlot, PillStyle, StripLayout, StripMode,
-    FLYOUT_CARD_PAD_DIP, FLYOUT_HEADER_HEIGHT_DIP, FLYOUT_PAD_DIP, WIDE_ICON_COL_DIP,
+    FLYOUT_CARD_PAD_DIP, FLYOUT_HEADER_HEIGHT_DIP, FLYOUT_PAD_DIP, PILL_GAP_DIP, WIDE_ICON_COL_DIP,
     WIDE_ICON_GAP_DIP, WIDE_PAD_X_DIP, WIDE_RATE_ICON_COL_DIP,
 };
 use crate::taskbar::TaskbarTheme;
@@ -25,9 +25,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
@@ -648,6 +648,7 @@ impl Renderer {
         origin: (i32, i32),
         size: (i32, i32),
         dpi: u32,
+        source_alpha: u8,
         paint: impl FnOnce(&ID2D1DCRenderTarget) -> Result<()>,
     ) -> Result<()> {
         let (x, y) = origin;
@@ -706,6 +707,7 @@ impl Renderer {
                     b: 0.0,
                     a: 0.0,
                 }));
+
                 let draw_res = paint(&rt);
                 let end_res = rt.EndDraw(None, None);
                 draw_res?;
@@ -720,7 +722,7 @@ impl Renderer {
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
-                    SourceConstantAlpha: 255,
+                    SourceConstantAlpha: source_alpha,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 UpdateLayeredWindow(
@@ -887,6 +889,8 @@ impl Renderer {
     /// `hovered_icon_pill` matches an OpenCode pill, its icon shows a copy-key affordance.
     /// When `forced_contrast_backdrop` is `true` (explicit theme opposite the actual taskbar
     /// background), pills render a subtle high-contrast plate at rest.
+    /// `strip_alpha` controls overall strip opacity for smooth show/hide fades, and
+    /// `collapsing_pill` (`Some((item_index, keep_frac))`) smoothly fades and clips a hiding pill.
     #[allow(clippy::too_many_arguments)]
     pub fn render_strip(
         &self,
@@ -904,6 +908,8 @@ impl Renderer {
         forced_contrast_backdrop: bool,
         update_flash: Option<UpdateFlashFrame>,
         drag_state: Option<(usize, usize)>,
+        strip_alpha: u8,
+        collapsing_pill: Option<(usize, f32)>,
     ) -> Result<()> {
         let scale = dpi as f32 / 96.0;
         let width_px = (layout.width_dip * scale).ceil() as i32;
@@ -911,207 +917,216 @@ impl Renderer {
         crate::settings_dialog::theme::set_active_app_skin(snapshot.app_skin);
         let pal = palette(theme);
 
-        self.commit_layered(hwnd, (x, y), (width_px, height_px), dpi, |rt| {
-            // Subtle near-invisible full-strip hit backdrop.
-            self.fill_rounded(
-                rt,
-                DipRect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: layout.width_dip,
-                    h: layout.height_dip,
-                },
-                6.0,
-                rgba(0, 0, 0, 0.01),
-            )?;
+        self.commit_layered(
+            hwnd,
+            (x, y),
+            (width_px, height_px),
+            dpi,
+            strip_alpha,
+            |rt| {
+                // Subtle near-invisible full-strip hit backdrop.
+                self.fill_rounded(
+                    rt,
+                    DipRect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: layout.width_dip,
+                        h: layout.height_dip,
+                    },
+                    6.0,
+                    rgba(0, 0, 0, 0.01),
+                )?;
 
-            // When an update just finished, briefly hide all strip panels together and show
-            // "Update complete" centered in the middle of the strip, then bring all panels back.
-            if let Some(flash) = update_flash {
-                let target_w = 172.0f32.min((layout.width_dip - 4.0).max(60.0));
-                let target_h = (layout.height_dip - 4.0).clamp(24.0, 38.0);
-                let centered = DipRect {
-                    x: (layout.width_dip - target_w) * 0.5,
-                    y: (layout.height_dip - target_h) * 0.5,
-                    w: target_w,
-                    h: target_h,
-                };
-                self.draw_update_complete_card(rt, centered, theme, flash)?;
-                return Ok(());
-            }
-
-            match &layout.mode {
-                StripMode::Hidden => {}
-                StripMode::Empty { rect, label } => {
-                    self.draw_slot_plate(
-                        rt,
-                        *rect,
-                        &pal,
-                        theme,
-                        hovered,
-                        forced_contrast_backdrop,
-                    )?;
-                    self.draw_text(rt, label, &self.fmt_btn, *rect, pal.muted)?;
-                }
-                StripMode::CompactSummary {
-                    rect,
-                    peak_percent,
-                    severity,
-                } => {
-                    self.draw_slot_plate(
-                        rt,
-                        *rect,
-                        &pal,
-                        theme,
-                        hovered,
-                        forced_contrast_backdrop,
-                    )?;
-                    let dot = DipRect {
-                        x: rect.x + 8.0,
-                        y: rect.y + (rect.h - 8.0) * 0.5,
-                        w: 8.0,
-                        h: 8.0,
+                // When an update just finished, briefly hide all strip panels together and show
+                // "Update complete" centered in the middle of the strip, then bring all panels back.
+                if let Some(flash) = update_flash {
+                    let target_w = 172.0f32.min((layout.width_dip - 4.0).max(60.0));
+                    let target_h = (layout.height_dip - 4.0).clamp(24.0, 38.0);
+                    let centered = DipRect {
+                        x: (layout.width_dip - target_w) * 0.5,
+                        y: (layout.height_dip - target_h) * 0.5,
+                        w: target_w,
+                        h: target_h,
                     };
-                    self.fill_rounded(rt, dot, 4.0, bar_color(*severity, &pal))?;
-                    let pct_txt = peak_percent
-                        .map(|p| format!("{:.0}%", p.round()))
-                        .unwrap_or_else(|| "--".to_string());
-                    self.draw_text(
-                        rt,
-                        &pct_txt,
-                        &self.fmt_rate,
-                        DipRect {
-                            x: rect.x + 18.0,
-                            y: rect.y,
-                            w: rect.w - 25.0,
-                            h: rect.h,
-                        },
-                        pal.text,
-                    )?;
+                    self.draw_update_complete_card(rt, centered, theme, flash)?;
+                    return Ok(());
                 }
-                StripMode::Pills {
-                    slots,
-                    overflow_badge,
-                    system_slot,
-                } => {
-                    let dragged_item = drag_state.map(|(src, _)| src);
-                    for slot in slots {
-                        if let Some(item) = snapshot.items.get(slot.item_index) {
-                            let is_dragged = dragged_item == Some(slot.item_index);
-                            let pill_hovered = is_dragged
-                                || (drag_state.is_none() && hovered_pill == Some(slot.item_index));
-                            let icon_hovered =
-                                drag_state.is_none() && hovered_icon_pill == Some(slot.item_index);
-                            let meter_now_ms = if snapshot.is_demo {
-                                snapshot.updated_at_ms
-                            } else {
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(snapshot.updated_at_ms, |d| d.as_millis() as i64)
-                            };
-                            self.draw_provider_pill(
-                                rt,
-                                item,
-                                slot,
-                                theme,
-                                &pal,
-                                pill_hovered,
-                                icon_hovered,
-                                forced_contrast_backdrop,
-                                snapshot.taskbar_meter_style,
-                                snapshot.taskbar_exhausted_style,
-                                meter_now_ms,
-                            )?;
-                            if is_dragged {
-                                self.stroke_rounded(
-                                    rt,
-                                    slot.rect,
-                                    6.0,
-                                    1.25,
-                                    D2D1_COLOR_F { a: 0.85, ..pal.ok },
-                                )?;
-                            }
-                        }
-                    }
-                    // Crisp vertical drop-target bar while dragging a provider card to reorder.
-                    if let Some((src_item, target_slot_pos)) = drag_state {
-                        let src_slot_pos = slots.iter().position(|s| s.item_index == src_item);
-                        if let (Some(src_pos), Some(target_slot)) =
-                            (src_slot_pos, slots.get(target_slot_pos))
-                        {
-                            if src_pos != target_slot_pos {
-                                let indicator_x = if target_slot_pos < src_pos {
-                                    (target_slot.rect.x - 3.5).max(1.0)
-                                } else {
-                                    (target_slot.rect.x + target_slot.rect.w + 1.5)
-                                        .min(layout.width_dip - 3.5)
-                                };
-                                self.fill_rounded(
-                                    rt,
-                                    DipRect {
-                                        x: indicator_x,
-                                        y: 4.0,
-                                        w: 2.5,
-                                        h: (layout.height_dip - 8.0).max(12.0),
-                                    },
-                                    1.25,
-                                    pal.ok,
-                                )?;
-                            }
-                        }
-                    }
-                    // Subtle 1px vertical hairline dividers centered between adjacent providers
-                    // when neither adjacent slot is hovered (and not using per-pill contrast plates).
-                    if !forced_contrast_backdrop {
-                        for pair in slots.windows(2) {
-                            let left = &pair[0];
-                            let right = &pair[1];
-                            if hovered_pill != Some(left.item_index)
-                                && hovered_pill != Some(right.item_index)
-                            {
-                                let sep_x = (left.rect.x + left.rect.w + right.rect.x) * 0.5 - 0.5;
-                                let sep_h = 18.0;
-                                let sep_y = (layout.height_dip - sep_h) * 0.5;
-                                self.fill_rounded(
-                                    rt,
-                                    DipRect {
-                                        x: sep_x,
-                                        y: sep_y,
-                                        w: 1.0,
-                                        h: sep_h,
-                                    },
-                                    0.5,
-                                    pal.sep,
-                                )?;
-                            }
-                        }
-                    }
-                    let badge_hovered = hovered && hovered_pill.is_none() && !hovered_system;
-                    if let Some((rect, count)) = overflow_badge {
+
+                match &layout.mode {
+                    StripMode::Hidden => {}
+                    StripMode::Empty { rect, label } => {
                         self.draw_slot_plate(
                             rt,
                             *rect,
                             &pal,
                             theme,
-                            badge_hovered,
+                            hovered,
                             forced_contrast_backdrop,
                         )?;
-                        let label = format!("+{count}");
-                        self.draw_text(rt, &label, &self.fmt_btn, *rect, pal.muted)?;
+                        self.draw_text(rt, label, &self.fmt_btn, *rect, pal.muted)?;
                     }
-                    if let (Some(sys_rect), Some(sys)) = (system_slot, snapshot.system.as_ref()) {
-                        // Subtle hairline divider separating AI provider pills from the System pill.
-                        if !forced_contrast_backdrop && !hovered_system {
-                            let left_neighbor =
-                                overflow_badge.map(|(r, _)| (r, badge_hovered)).or_else(|| {
-                                    slots
-                                        .last()
-                                        .map(|s| (s.rect, hovered_pill == Some(s.item_index)))
-                                });
-                            if let Some((left_rect, left_hovered)) = left_neighbor {
-                                if !left_hovered {
+                    StripMode::CompactSummary {
+                        rect,
+                        peak_percent,
+                        severity,
+                    } => {
+                        self.draw_slot_plate(
+                            rt,
+                            *rect,
+                            &pal,
+                            theme,
+                            hovered,
+                            forced_contrast_backdrop,
+                        )?;
+                        let dot = DipRect {
+                            x: rect.x + 8.0,
+                            y: rect.y + (rect.h - 8.0) * 0.5,
+                            w: 8.0,
+                            h: 8.0,
+                        };
+                        self.fill_rounded(rt, dot, 4.0, bar_color(*severity, &pal))?;
+                        let pct_txt = peak_percent
+                            .map(|p| format!("{:.0}%", p.round()))
+                            .unwrap_or_else(|| "--".to_string());
+                        self.draw_text(
+                            rt,
+                            &pct_txt,
+                            &self.fmt_rate,
+                            DipRect {
+                                x: rect.x + 18.0,
+                                y: rect.y,
+                                w: rect.w - 25.0,
+                                h: rect.h,
+                            },
+                            pal.text,
+                        )?;
+                    }
+                    StripMode::Pills {
+                        slots,
+                        overflow_badge,
+                        system_slot,
+                    } => {
+                        let dragged_item = drag_state.map(|(src, _)| src);
+                        for slot in slots {
+                            if let Some(item) = snapshot.items.get(slot.item_index) {
+                                let collapse_keep = collapsing_pill
+                                    .filter(|(idx, _)| *idx == slot.item_index)
+                                    .map(|(_, k)| k);
+                                if collapse_keep.is_some_and(|k| k <= 0.03) {
+                                    continue;
+                                }
+                                let is_dragged = dragged_item == Some(slot.item_index);
+                                let pill_hovered = is_dragged
+                                    || (drag_state.is_none()
+                                        && collapse_keep.is_none()
+                                        && hovered_pill == Some(slot.item_index));
+                                let icon_hovered = drag_state.is_none()
+                                    && collapse_keep.is_none()
+                                    && hovered_icon_pill == Some(slot.item_index);
+                                let meter_now_ms = if snapshot.is_demo {
+                                    snapshot.updated_at_ms
+                                } else {
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_or(snapshot.updated_at_ms, |d| d.as_millis() as i64)
+                                };
+                                if let Some(keep) = collapse_keep {
+                                    // Smoothly clip to the shrinking slot rect and fade opacity to 0.
+                                    let clip_rect = to_d2d_rect(slot.rect);
+                                    // SAFETY: PushLayer / PopLayer balanced inside active BeginDraw.
+                                    let res = unsafe {
+                                        let layer = rt.CreateLayer(None)?;
+                                        let mut params = D2D1_LAYER_PARAMETERS {
+                                            contentBounds: clip_rect,
+                                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                            opacity: keep.clamp(0.0, 1.0),
+                                            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                                            ..Default::default()
+                                        };
+                                        params.maskTransform.M11 = 1.0;
+                                        params.maskTransform.M22 = 1.0;
+                                        rt.PushLayer(&params, &layer);
+                                        let r = self.draw_provider_pill(
+                                            rt,
+                                            item,
+                                            slot,
+                                            theme,
+                                            &pal,
+                                            pill_hovered,
+                                            icon_hovered,
+                                            forced_contrast_backdrop,
+                                            snapshot.taskbar_meter_style,
+                                            snapshot.taskbar_exhausted_style,
+                                            meter_now_ms,
+                                        );
+                                        rt.PopLayer();
+                                        r
+                                    };
+                                    res?;
+                                } else {
+                                    self.draw_provider_pill(
+                                        rt,
+                                        item,
+                                        slot,
+                                        theme,
+                                        &pal,
+                                        pill_hovered,
+                                        icon_hovered,
+                                        forced_contrast_backdrop,
+                                        snapshot.taskbar_meter_style,
+                                        snapshot.taskbar_exhausted_style,
+                                        meter_now_ms,
+                                    )?;
+                                }
+                                if is_dragged {
+                                    self.stroke_rounded(
+                                        rt,
+                                        slot.rect,
+                                        6.0,
+                                        1.25,
+                                        D2D1_COLOR_F { a: 0.85, ..pal.ok },
+                                    )?;
+                                }
+                            }
+                        }
+                        // Crisp vertical drop-target bar while dragging a provider card to reorder.
+                        if let Some((src_item, target_slot_pos)) = drag_state {
+                            let src_slot_pos = slots.iter().position(|s| s.item_index == src_item);
+                            if let (Some(src_pos), Some(target_slot)) =
+                                (src_slot_pos, slots.get(target_slot_pos))
+                            {
+                                if src_pos != target_slot_pos {
+                                    let indicator_x = if target_slot_pos < src_pos {
+                                        (target_slot.rect.x - 3.5).max(1.0)
+                                    } else {
+                                        (target_slot.rect.x + target_slot.rect.w + 1.5)
+                                            .min(layout.width_dip - 3.5)
+                                    };
+                                    self.fill_rounded(
+                                        rt,
+                                        DipRect {
+                                            x: indicator_x,
+                                            y: 4.0,
+                                            w: 2.5,
+                                            h: (layout.height_dip - 8.0).max(12.0),
+                                        },
+                                        1.25,
+                                        pal.ok,
+                                    )?;
+                                }
+                            }
+                        }
+                        // Subtle 1px vertical hairline dividers centered between adjacent providers
+                        // when neither adjacent slot is hovered (and not using per-pill contrast plates).
+                        if !forced_contrast_backdrop {
+                            for pair in slots.windows(2) {
+                                let left = &pair[0];
+                                let right = &pair[1];
+                                if hovered_pill != Some(left.item_index)
+                                    && hovered_pill != Some(right.item_index)
+                                {
                                     let sep_x =
-                                        (left_rect.x + left_rect.w + sys_rect.x) * 0.5 - 0.5;
+                                        (left.rect.x + left.rect.w + right.rect.x) * 0.5 - 0.5;
                                     let sep_h = 18.0;
                                     let sep_y = (layout.height_dip - sep_h) * 0.5;
                                     self.fill_rounded(
@@ -1128,20 +1143,64 @@ impl Renderer {
                                 }
                             }
                         }
-                        self.draw_system_pill(
-                            rt,
-                            sys,
-                            *sys_rect,
-                            theme,
-                            &pal,
-                            hovered_system,
-                            forced_contrast_backdrop,
-                        )?;
+                        let badge_hovered = hovered && hovered_pill.is_none() && !hovered_system;
+                        if let Some((rect, count)) = overflow_badge {
+                            self.draw_slot_plate(
+                                rt,
+                                *rect,
+                                &pal,
+                                theme,
+                                badge_hovered,
+                                forced_contrast_backdrop,
+                            )?;
+                            let label = format!("+{count}");
+                            self.draw_text(rt, &label, &self.fmt_btn, *rect, pal.muted)?;
+                        }
+                        if let (Some(sys_rect), Some(sys)) = (system_slot, snapshot.system.as_ref())
+                        {
+                            // Subtle hairline divider separating AI provider pills from the System pill.
+                            if !forced_contrast_backdrop && !hovered_system {
+                                let left_neighbor =
+                                    overflow_badge.map(|(r, _)| (r, badge_hovered)).or_else(|| {
+                                        slots
+                                            .last()
+                                            .map(|s| (s.rect, hovered_pill == Some(s.item_index)))
+                                    });
+                                if let Some((left_rect, left_hovered)) = left_neighbor {
+                                    if !left_hovered {
+                                        let sep_x =
+                                            (left_rect.x + left_rect.w + sys_rect.x) * 0.5 - 0.5;
+                                        let sep_h = 18.0;
+                                        let sep_y = (layout.height_dip - sep_h) * 0.5;
+                                        self.fill_rounded(
+                                            rt,
+                                            DipRect {
+                                                x: sep_x,
+                                                y: sep_y,
+                                                w: 1.0,
+                                                h: sep_h,
+                                            },
+                                            0.5,
+                                            pal.sep,
+                                        )?;
+                                    }
+                                }
+                            }
+                            self.draw_system_pill(
+                                rt,
+                                sys,
+                                *sys_rect,
+                                theme,
+                                &pal,
+                                hovered_system,
+                                forced_contrast_backdrop,
+                            )?;
+                        }
                     }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2079,7 +2138,7 @@ impl Renderer {
         crate::settings_dialog::theme::set_active_app_skin(snapshot.app_skin);
         let pal = palette(theme);
 
-        self.commit_layered(hwnd, (x, y), (width_px, height_px), dpi, |rt| {
+        self.commit_layered(hwnd, (x, y), (width_px, height_px), dpi, 255, |rt| {
             let is_gem = snapshot.app_skin == usagedeck_core::store::AppSkin::GeminiGem;
             let inset = if is_gem { 0.75 } else { 0.5 };
             let outer = DipRect {
@@ -2397,6 +2456,77 @@ impl Renderer {
     }
 }
 
+/// Update only the master `SourceConstantAlpha` of an already-committed layered strip HWND
+/// (used for zero-cost 60fps strip fade-out before `ShowWindow(SW_HIDE)`).
+pub fn set_strip_alpha(hwnd: HWND, x: i32, y: i32, alpha: u8) {
+    let pt_dst = POINT { x, y };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    // SAFETY: updates only the master alpha & position of our layered taskbar strip HWND.
+    unsafe {
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&pt_dst),
+            None,
+            None,
+            None,
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+    }
+}
+
+/// Smoothly collapse `item_idx`'s slot width by `keep_frac` (`1.0` = full width -> `0.0` = gone),
+/// shifting every slot to its right leftward and shrinking `layout.width_dip` identically so the
+/// right-anchored taskbar strip glides smoothly toward the tray without jumping.
+pub fn apply_collapse_to_layout(
+    layout: &StripLayout,
+    item_idx: usize,
+    keep_frac: f32,
+) -> StripLayout {
+    let keep = keep_frac.clamp(0.0, 1.0);
+    if keep >= 0.999 {
+        return layout.clone();
+    }
+    let mut out = layout.clone();
+    if let StripMode::Pills {
+        ref mut slots,
+        ref mut overflow_badge,
+        ref mut system_slot,
+    } = out.mode
+    {
+        let Some(pos) = slots.iter().position(|s| s.item_index == item_idx) else {
+            return out;
+        };
+        let has_other_items = slots.len() > 1 || overflow_badge.is_some() || system_slot.is_some();
+        let full_w = slots[pos].rect.w;
+        let gap_w = if has_other_items { PILL_GAP_DIP } else { 0.0 };
+        let delta_w = (full_w + gap_w) * (1.0 - keep);
+        slots[pos].rect.w = (full_w * keep).max(0.0);
+        for slot in slots.iter_mut().skip(pos + 1) {
+            slot.rect.x -= delta_w;
+            slot.icon_rect.x -= delta_w;
+            for mr in &mut slot.meter_rects {
+                mr.x -= delta_w;
+            }
+        }
+        if let Some((ref mut rect, _)) = overflow_badge {
+            rect.x -= delta_w;
+        }
+        if let Some(ref mut rect) = system_slot {
+            rect.x -= delta_w;
+        }
+        out.width_dip = (out.width_dip - delta_w).max(8.0);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2486,5 +2616,51 @@ mod tests {
 
         assert!(compute_update_flash_frame(UPDATE_FLASH_TOTAL_MS).is_none());
         assert!(compute_update_flash_frame(UPDATE_FLASH_TOTAL_MS + 500).is_none());
+    }
+
+    #[test]
+    fn collapse_layout_shrinks_slot_and_shifts_right_neighbors() {
+        let mk = |item_index: usize, x: f32, w: f32| PillSlot {
+            item_index,
+            rect: DipRect {
+                x,
+                y: 2.0,
+                w,
+                h: 34.0,
+            },
+            icon_rect: DipRect {
+                x: x + 4.0,
+                y: 2.0,
+                w: 16.0,
+                h: 34.0,
+            },
+            extended: false,
+            style: PillStyle::WideMeters,
+            meter_rects: vec![DipRect {
+                x: x + 24.0,
+                y: 2.0,
+                w: 52.0,
+                h: 34.0,
+            }],
+        };
+        let base = StripLayout {
+            width_dip: 314.0,
+            height_dip: 38.0,
+            mode: StripMode::Pills {
+                slots: vec![mk(0, 3.0, 100.0), mk(1, 110.0, 100.0), mk(2, 217.0, 94.0)],
+                overflow_badge: None,
+                system_slot: None,
+            },
+        };
+        let half = apply_collapse_to_layout(&base, 1, 0.5);
+        let expected_delta = (100.0 + PILL_GAP_DIP) * 0.5;
+        assert!((half.width_dip - (314.0 - expected_delta)).abs() < 1e-3);
+        let StripMode::Pills { slots, .. } = half.mode else {
+            panic!("expected Pills");
+        };
+        assert_eq!(slots[0].rect.x, 3.0);
+        assert!((slots[1].rect.w - 50.0).abs() < 1e-3);
+        assert!((slots[2].rect.x - (217.0 - expected_delta)).abs() < 1e-3);
+        assert!((slots[2].meter_rects[0].x - (241.0 - expected_delta)).abs() < 1e-3);
     }
 }
