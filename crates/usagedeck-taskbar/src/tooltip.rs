@@ -473,7 +473,7 @@ enum FooterStyle {
     Muted,
 }
 
-fn resolve_footer(item: &ProviderItem, footer_hint: Option<&str>) -> (String, FooterStyle) {
+fn resolve_footer(_item: &ProviderItem, footer_hint: Option<&str>) -> (String, FooterStyle) {
     if let Some(hint) = footer_hint.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = hint.to_ascii_lowercase();
         let style = if hint.contains('×') || lower.contains("hide") {
@@ -484,10 +484,6 @@ fn resolve_footer(item: &ProviderItem, footer_hint: Option<&str>) -> (String, Fo
             FooterStyle::HintAccent
         };
         return (hint.to_string(), style);
-    }
-
-    if item.exhausted && item.exhausted_until_ms.is_some() {
-        return ("Hide until reset".to_string(), FooterStyle::Muted);
     }
 
     (String::new(), FooterStyle::Muted)
@@ -1464,15 +1460,7 @@ impl TooltipWindow {
                 fg,
             });
         }
-        if item.exhausted {
-            let (bg, border, fg) = HoverPalette::tinted_pill(pal.danger, theme);
-            badge_specs.push(BadgeSpec {
-                text: "Limit full".to_string(),
-                bg,
-                border,
-                fg,
-            });
-        } else if item.auth_expired {
+        if !item.exhausted && item.auth_expired {
             let (bg, border, fg) = HoverPalette::tinted_pill(pal.warn, theme);
             badge_specs.push(BadgeSpec {
                 text: "Sign in".to_string(),
@@ -1562,7 +1550,7 @@ impl TooltipWindow {
         if item.exhausted {
             if let Some(until_ms) = item.exhausted_until_ms {
                 footer_btn_specs.push((
-                    "Hide".to_string(),
+                    "Hide until reset".to_string(),
                     HoverCardAction::HideUntilReset {
                         provider: item.provider,
                         account_id: item.account_id.clone(),
@@ -1613,7 +1601,7 @@ impl TooltipWindow {
             let mut btns_w: f32 = 0.0;
             for (i, (label, _, _)) in footer_btn_specs.iter().enumerate() {
                 let (tw, _) =
-                    self.measure_text(label, &self.fmt_button, 120.0, FOOTER_BTN_H_DIP)?;
+                    self.measure_text(label, &self.fmt_button, 180.0, FOOTER_BTN_H_DIP)?;
                 let bw = (tw.ceil() + FOOTER_BTN_PAD_X_DIP * 2.0).max(46.0);
                 btns_w += bw + if i > 0 { FOOTER_BTN_GAP_DIP } else { 0.0 };
             }
@@ -1788,7 +1776,7 @@ impl TooltipWindow {
                 let btn_y = cursor_y + (footer_h - FOOTER_BTN_H_DIP) * 0.5;
                 for (label, action, tone) in footer_btn_specs.into_iter().rev() {
                     let (tw, _) =
-                        self.measure_text(&label, &self.fmt_button, 120.0, FOOTER_BTN_H_DIP)?;
+                        self.measure_text(&label, &self.fmt_button, 180.0, FOOTER_BTN_H_DIP)?;
                     let bw = (tw.ceil() + FOOTER_BTN_PAD_X_DIP * 2.0).max(46.0);
                     let bx = btn_right - bw;
                     footer_buttons.push(HoverCardButton {

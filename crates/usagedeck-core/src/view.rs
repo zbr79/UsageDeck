@@ -176,11 +176,7 @@ impl BarView {
         match self.percent {
             Some(p) => {
                 let rounded = p.round() as i32;
-                if rounded >= 100 {
-                    "100".to_string()
-                } else {
-                    format!("{rounded}%")
-                }
+                format!("{rounded}%")
             }
             None => "--".to_string(),
         }
@@ -248,6 +244,9 @@ pub struct TaskbarSnapshot {
     /// Latest live CPU & Memory telemetry + parent-app breakdown when enabled.
     #[serde(default)]
     pub system: Option<crate::sysmon::SystemSnapshot>,
+    /// Provider titles that were manually hidden until reset and just came back early.
+    #[serde(default)]
+    pub early_resets: Vec<String>,
 }
 
 fn default_true_snap() -> bool {
@@ -1114,6 +1113,22 @@ pub async fn poll_snapshot(core: &Core) -> TaskbarSnapshot {
         snoozed_count += hidden_count;
     }
 
+    // If a manually hidden account is no longer exhausted (e.g. surprise early reset from
+    // OpenAI / Anthropic / Google), clear its stale snoozed_until entry so hitting 100% again
+    // later won't silently re-hide it, and notify the UI when it came back > 5m early.
+    let (stale_snooze_keys, early_resets) = collect_recovered_snoozes(&settings, &items, now_ms);
+    if !stale_snooze_keys.is_empty() {
+        let _ = core
+            .store
+            .update_settings(|mut s| {
+                for key in &stale_snooze_keys {
+                    s.snoozed_until.remove(key);
+                }
+                s
+            })
+            .await;
+    }
+
     TaskbarSnapshot {
         items,
         updated_at_ms: now_ms,
@@ -1126,7 +1141,50 @@ pub async fn poll_snapshot(core: &Core) -> TaskbarSnapshot {
         taskbar_exhausted_style: settings.taskbar_exhausted_style,
         system_monitor_enabled: settings.system_monitor_enabled,
         system: None,
+        early_resets,
     }
+}
+
+/// Minimum lead time (5 minutes before the saved reset timestamp) required to classify an
+/// auto-unhidden provider as a surprise "early reset" (avoids false positives from clock skew).
+const EARLY_RESET_TOAST_MIN_MS: i64 = 5 * 60 * 1000;
+
+/// Find any active `settings.snoozed_until` entries whose account is now visible & not exhausted.
+///
+/// Returns `(keys_to_remove, early_reset_titles)`:
+/// - `keys_to_remove`: exact stored keys in `settings.snoozed_until` to clear immediately so
+///   future 100% hits don't silently re-hide under an expired surprise-reset window.
+/// - `early_reset_titles`: display titles of providers that recovered at least 5 minutes before
+///   their saved reset timestamp (e.g. a server-pushed reset from OpenAI/Anthropic/Google).
+fn collect_recovered_snoozes(
+    settings: &Settings,
+    items: &[ProviderItem],
+    now_ms: i64,
+) -> (Vec<String>, Vec<String>) {
+    if settings.snoozed_until.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut keys_to_clear = Vec::new();
+    let mut early_titles = Vec::new();
+    for item in items {
+        if item.exhausted {
+            continue;
+        }
+        let target = format!("{}:{}", item.provider.key_prefix(), item.account_id.trim());
+        for (stored_key, &until) in &settings.snoozed_until {
+            if stored_key.eq_ignore_ascii_case(&target) {
+                if !keys_to_clear.contains(stored_key) {
+                    keys_to_clear.push(stored_key.clone());
+                }
+                if (until as i64) > now_ms + EARLY_RESET_TOAST_MIN_MS
+                    && !early_titles.contains(&item.title)
+                {
+                    early_titles.push(item.title.clone());
+                }
+            }
+        }
+    }
+    (keys_to_clear, early_titles)
 }
 
 struct ClaudeSpendInfo {
@@ -1628,11 +1686,22 @@ fn build_codex_items(
 
         let has_five_hour = u.used_percent.is_some() || u.reset_at.is_some();
         let has_weekly = u.weekly_used_percent.is_some() || u.weekly_reset_at.is_some();
+        let primary_is_weekly = u.limit_window_seconds.is_some_and(|s| s >= 86_400.0)
+            || (!has_weekly
+                && u.reset_at
+                    .as_deref()
+                    .and_then(parse_iso_ms)
+                    .is_some_and(|ms| ms - now_ms > 24 * 60 * 60 * 1000));
+        let (primary_key, primary_label) = if primary_is_weekly {
+            ("weekly", "Weekly")
+        } else {
+            ("fiveHour", "5h")
+        };
         let mut raw_bars = Vec::new();
         if has_five_hour || !has_weekly {
             raw_bars.push(BarView::new(
-                "fiveHour",
-                "5h",
+                primary_key,
+                primary_label,
                 u.used_percent,
                 u.reset_at.clone(),
                 now_ms,
@@ -1652,10 +1721,10 @@ fn build_codex_items(
         let flyout_bars = filter_hidden_bars(raw_bars, &hidden);
         let hover_bars = non_empty_hover_bars(flyout_bars.clone());
 
-        let five_hour_shown = flyout_bars.iter().any(|b| b.key == "fiveHour");
-        let five_hour_stale_passed = stale && is_passed(u.reset_at.as_deref(), now_ms);
+        let primary_shown = flyout_bars.iter().any(|b| b.key == primary_key);
+        let primary_stale_passed = stale && is_passed(u.reset_at.as_deref(), now_ms);
         let exhausted =
-            (!auth_expired && five_hour_shown && u.limit_reached && !five_hour_stale_passed)
+            (!auth_expired && primary_shown && u.limit_reached && !primary_stale_passed)
                 || flyout_bars
                     .iter()
                     .any(|b| b.severity == BarSeverity::Danger);
@@ -4149,6 +4218,7 @@ pub fn demo_snapshot(now_ms: i64) -> TaskbarSnapshot {
         taskbar_exhausted_style: TaskbarExhaustedStyle::default(),
         system_monitor_enabled: true,
         system: Some(crate::sysmon::demo_system_snapshot()),
+        early_resets: Vec::new(),
     }
 }
 
@@ -4719,6 +4789,44 @@ mod tests {
                 ("Account".to_string(), "user@openai.com".to_string()),
             ]
         );
+
+        // Stale snooze entry is identified for cleanup and flagged as an early reset (> 5m early).
+        let (keys, early) = collect_recovered_snoozes(&settings, &items, NOW);
+        assert_eq!(keys, vec!["Codex:User@OpenAI.com".to_string()]);
+        assert_eq!(early, vec!["Codex".to_string()]);
+
+        // Near-boundary normal reset (only 2 minutes before saved timestamp) still clears the key
+        // without triggering a false "reset early" toast.
+        let (keys_near, early_near) =
+            collect_recovered_snoozes(&settings, &items, NOW + 3_600_000 - 120_000);
+        assert_eq!(keys_near, vec!["Codex:User@OpenAI.com".to_string()]);
+        assert!(early_near.is_empty());
+    }
+
+    #[test]
+    fn codex_weekly_only_primary_window_labels_as_weekly_and_formats_100_percent() {
+        let rows = vec![json!({
+            "id": "weekly@openai.com",
+            "active": true,
+            "stale": false,
+            "usage": {
+                "email": "weekly@openai.com",
+                "planType": "plus",
+                "usedPercent": 100.0,
+                "limitWindowSeconds": 604800.0,
+                "resetAt": iso_in(6 * 24 * 60),
+                "limitReached": true
+            }
+        })];
+        let (items, snoozed) = build_codex_items(&rows, &Settings::default(), NOW);
+        assert_eq!(snoozed, 0);
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert!(item.exhausted);
+        assert_eq!(item.taskbar_bars.len(), 1);
+        assert_eq!(item.taskbar_bars[0].key, "weekly");
+        assert_eq!(item.taskbar_bars[0].label, "Weekly");
+        assert_eq!(item.taskbar_bars[0].percent_label(), "100%");
     }
 
     #[test]

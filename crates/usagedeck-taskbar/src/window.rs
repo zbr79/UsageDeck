@@ -1346,7 +1346,39 @@ unsafe extern "system" fn strip_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_APP_SNAPSHOT | WM_SETTINGCHANGE => {
+        WM_APP_SNAPSHOT => {
+            sync_and_paint_strip_ui();
+            try_with_state(|s| {
+                let resets = s.shared.take_early_resets();
+                if resets.is_empty() {
+                    return;
+                }
+                let text = match resets.as_slice() {
+                    [only] => format!("{only} reset early — back on taskbar"),
+                    many => format!("{} reset early — back on taskbar", many.join(" & ")),
+                };
+                let anchor = if resets.len() == 1 {
+                    let (snap, _) = s.shared.get();
+                    let scale = s.metrics.map_or(1.0, |m| m.scale);
+                    let (sx, sy, _, _) = s.strip_pos;
+                    snap.items
+                        .iter()
+                        .position(|it| it.title == resets[0])
+                        .and_then(|idx| s.strip_layout.as_ref().and_then(|l| l.pill_rect(idx)))
+                        .map(|r| pill_screen_rect_px(sx, sy, r, scale))
+                } else {
+                    None
+                };
+                s.toast = Some(ToastNotice {
+                    text,
+                    anchor,
+                    expires_at: Instant::now() + Duration::from_millis(4200),
+                });
+                update_active_tooltip(s);
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
             sync_and_paint_strip_ui();
             LRESULT(0)
         }
