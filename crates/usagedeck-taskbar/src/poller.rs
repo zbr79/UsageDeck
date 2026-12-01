@@ -54,6 +54,7 @@ impl SharedSnapshot {
                 taskbar_exhausted_style: usagedeck_core::store::TaskbarExhaustedStyle::default(),
                 system_monitor_enabled: true,
                 system: None,
+                early_resets: Vec::new(),
             }
         };
         Arc::new(Self {
@@ -75,9 +76,22 @@ impl SharedSnapshot {
         } else if !snap.system_monitor_enabled {
             snap.system = None;
         }
+        // Keep any unseen early-reset notices queued until the UI thread consumes them.
+        let mut merged_resets = std::mem::take(&mut guard.early_resets);
+        for title in snap.early_resets.drain(..) {
+            if !merged_resets.contains(&title) {
+                merged_resets.push(title);
+            }
+        }
+        snap.early_resets = merged_resets;
         *guard = snap;
         drop(guard);
         *self.loading.lock().unwrap() = false;
+    }
+
+    /// Drain provider titles that returned early from a manual snooze (e.g. surprise reset).
+    pub fn take_early_resets(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.lock().unwrap().early_resets)
     }
 
     pub fn set_system(&self, system: Option<SystemSnapshot>) -> bool {
