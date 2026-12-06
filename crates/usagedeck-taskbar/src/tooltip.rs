@@ -133,6 +133,8 @@ pub fn classify_toast_tone(text: &str) -> ToastTone {
         ToastTone::Warn
     } else if lower.contains("copied")
         || lower.contains("updated")
+        || lower.contains("up to date")
+        || lower.contains("ready")
         || lower.contains("saved")
         || lower.contains("complete")
     {
@@ -3365,6 +3367,18 @@ mod tests {
             ToastTone::Warn
         );
         assert_eq!(classify_toast_tone("Refreshing usage…"), ToastTone::Info);
+        assert_eq!(
+            classify_toast_tone("Up to date (v2.16.12)"),
+            ToastTone::Success
+        );
+        assert_eq!(
+            classify_toast_tone("Update v2.16.13 ready — installing…"),
+            ToastTone::Success
+        );
+        assert_eq!(
+            classify_toast_tone("Update check failed: GitHub API rate limit reached"),
+            ToastTone::Warn
+        );
     }
 
     #[test]

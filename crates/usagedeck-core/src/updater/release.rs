@@ -63,6 +63,8 @@ pub enum UpdateError {
     Integrity(String),
     #[error("could not save the installer: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    RateLimited(String),
 }
 
 #[derive(Deserialize)]
@@ -77,6 +79,23 @@ struct GithubAsset {
     browser_download_url: String,
     size: u64,
     digest: Option<String>,
+}
+
+/// Parse the release version from GitHub's `HEAD /releases/latest` redirect `Location` header
+/// (e.g. `https://github.com/zbr79/UsageDeck/releases/tag/v2.16.11`).
+///
+/// Checking the web redirect consumes zero GitHub REST API rate-limit quota, so background checks
+/// can probe for new versions cheaply and only hit `api.github.com` once a newer release exists
+/// to fetch the verified SHA-256 digest and installer size.
+pub fn parse_release_tag_from_location(location: &str) -> Option<Version> {
+    let trimmed = location.trim();
+    let path = trimmed.split(['?', '#']).next()?;
+    let path = path.trim_end_matches('/');
+    let (_, tag) = path.rsplit_once("/releases/tag/")?;
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    tag.parse::<Version>().ok()
 }
 
 /// Parse GitHub's `GET /repos/{owner}/{repo}/releases/latest` response.
@@ -258,5 +277,35 @@ mod tests {
         assert!(verify(b"installer bytes!", &release).is_err());
         release.size += 1;
         assert!(verify(bytes, &release).is_err());
+    }
+
+    #[test]
+    fn parses_release_version_from_github_redirect_location() {
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/zbr79/UsageDeck/releases/tag/v2.16.11"
+            ),
+            Some(v(2, 16, 11))
+        );
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/zbr79/UsageDeck/releases/tag/v2.16.12/?ref=latest#notes"
+            ),
+            Some(v(2, 16, 12))
+        );
+        assert_eq!(
+            parse_release_tag_from_location("/zbr79/UsageDeck/releases/tag/2.17.0"),
+            Some(v(2, 17, 0))
+        );
+        for bad in [
+            "",
+            "https://github.com/zbr79/UsageDeck/releases",
+            "https://github.com/zbr79/UsageDeck/releases/tag/",
+            "https://github.com/zbr79/UsageDeck/releases/tag/v2.16.12-beta.1",
+            "https://github.com/zbr79/UsageDeck/releases/tag/v2.16.12/extra",
+            "https://github.com/zbr79/UsageDeck/releases/tag/latest",
+        ] {
+            assert_eq!(parse_release_tag_from_location(bad), None, "{bad}");
+        }
     }
 }

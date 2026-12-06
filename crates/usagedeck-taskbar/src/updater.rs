@@ -1,10 +1,18 @@
 //! Pure-Rust background auto-updater.
 //!
-//! Queries GitHub's latest release 5 s after start and every 60 s thereafter using conditional
-//! `If-None-Match` ETag requests (plus manual checks on demand), verifies the `UsageDeck-Setup.exe`
-//! asset size and SHA-256 digest using `usagedeck_core::updater::{release, status}`, downloads it
-//! to `%TEMP%`, and launches it silently with `/S /R /UPDATE` before exiting so the installer can
-//! replace the executable and relaunch UsageDeck automatically.
+//! Checks for new releases 5 s after start and every 3 min thereafter using a two-stage flow:
+//! 1. **Zero-API-quota tag probe:** sends `HEAD https://github.com/zbr79/UsageDeck/releases/latest`
+//!    without following redirects and parses the `Location` tag. This consumes zero GitHub REST
+//!    API rate-limit quota (unlike `api.github.com`, where even `304 Not Modified` decrements the
+//!    60 req/hr unauthenticated limit). When the running version is already up to date (or the
+//!    newest installer is already verified on disk), the check finishes immediately with 0 API
+//!    calls.
+//! 2. **Verified metadata & download:** only when a newer version is published (or if the web
+//!    probe is unavailable), queries `api.github.com` once for `UsageDeck-Setup.exe`'s exact byte
+//!    size and SHA-256 digest, verifies the downloaded bytes with
+//!    `usagedeck_core::updater::{release, status}`, writes atomically to `%TEMP%`, and launches it
+//!    silently with `/S /R /UPDATE` before exiting so the installer can replace the executable and
+//!    relaunch UsageDeck automatically.
 //!
 //! Safety rules (parity with v1):
 //! - Debug and Cargo-target builds never run background checks or auto-install themselves
@@ -12,30 +20,35 @@
 //! - Auto-install waits while `pause_auto_install` is `true` (e.g., while the Settings dialog is
 //!   open) and proceeds once it clears.
 
+use chrono::{Local, TimeZone};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use usagedeck_core::updater::release::{
-    is_newer, parse_release, verify, Release, UpdateError, Version,
+    is_newer, parse_release, parse_release_tag_from_location, verify, Release, UpdateError, Version,
 };
-use usagedeck_core::updater::status::{decide_auto_install, Machine, Outcome};
+use usagedeck_core::updater::status::{decide_auto_install, save_diag_report, Machine, Outcome};
 
 pub use usagedeck_core::updater::status::{AutoInstall, Phase, Trigger, UpdateStatus};
 
 pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/zbr79/UsageDeck/releases/latest";
+pub const LATEST_RELEASE_WEB_URL: &str = "https://github.com/zbr79/UsageDeck/releases/latest";
 
 /// GitHub's API rejects requests without a User-Agent.
 const USER_AGENT: &str = "UsageDeck-updater";
 
 const FIRST_CHECK: Duration = Duration::from_secs(5);
-const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60);
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const AUTO_INSTALL_POLL: Duration = Duration::from_secs(1);
+const MIN_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
+const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const MAX_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(65 * 60);
 
 /// Silent NSIS flags: `/S` silent mode (closes running UsageDeck without prompting), `/R`
 /// relaunches the app after install, `/UPDATE` preserves API keys and the Run entry.
@@ -77,7 +90,7 @@ impl Default for UpdaterOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpdaterCmd {
-    RunCheck { bypass_etag: bool },
+    RunCheck { manual: bool },
     PollAutoInstall,
     Stop,
 }
@@ -86,6 +99,7 @@ struct UpdaterInner {
     machine: Mutex<Machine>,
     auto_install: Mutex<Option<AutoInstall>>,
     last_etag: Mutex<Option<String>>,
+    api_backoff_until: Mutex<Option<Instant>>,
     pause_auto_install: Arc<AtomicBool>,
     installing: AtomicBool,
     current_version: Version,
@@ -107,6 +121,23 @@ impl UpdaterInner {
         self.lock_machine().status().clone()
     }
 
+    /// Persist a redacted updater snapshot for Copy Diagnostics without holding nested locks.
+    fn record_diagnostics(&self) {
+        let status = self.status();
+        let status_block = status.report(format_local_ms);
+        let auto_line = self.auto_install_report();
+        let backoff_line = self
+            .api_backoff_remaining(Instant::now())
+            .map(|wait| {
+                format!(
+                    "\nAPI backoff: ~{} min remaining",
+                    wait.as_secs().div_ceil(60).max(1)
+                )
+            })
+            .unwrap_or_default();
+        save_diag_report(format!("{status_block}\n{auto_line}{backoff_line}"));
+    }
+
     /// Apply `change` to the state machine and notify `on_status_change` (outside the lock)
     /// whenever the serialized [`UpdateStatus`] changed.
     fn update<T>(&self, change: impl FnOnce(&mut Machine) -> T) -> T {
@@ -118,6 +149,9 @@ impl UpdaterInner {
             let changed = (after != before).then_some(after);
             (result, changed)
         };
+        if changed.is_some() {
+            self.record_diagnostics();
+        }
         if let (Some(status), Some(cb)) = (changed.as_ref(), self.on_status_change.as_ref()) {
             cb(status);
         }
@@ -126,17 +160,24 @@ impl UpdaterInner {
 
     /// Record the auto-install watcher's latest decision, logging when it changes.
     fn decided(&self, decision: &AutoInstall) {
-        let mut last = self
-            .auto_install
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if last.as_ref() != Some(decision) {
-            log::info!("auto-install: {decision}");
-            *last = Some(decision.clone());
+        let changed = {
+            let mut last = self
+                .auto_install
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.as_ref() != Some(decision) {
+                log::info!("auto-install: {decision}");
+                *last = Some(decision.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.record_diagnostics();
         }
     }
 
-    #[cfg(test)]
     fn auto_install_report(&self) -> String {
         let last = self
             .auto_install
@@ -146,6 +187,37 @@ impl UpdaterInner {
             Some(decision) => format!("Auto-install: {decision}"),
             None => "Auto-install: not decided yet".into(),
         }
+    }
+
+    fn api_backoff_remaining(&self, now: Instant) -> Option<Duration> {
+        let mut slot = self
+            .api_backoff_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *slot {
+            Some(until) if until > now => Some(until.duration_since(now)),
+            Some(_) => {
+                *slot = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn record_api_backoff(&self, wait: Duration, now: Instant) {
+        let clamped = wait.clamp(MIN_RATE_LIMIT_BACKOFF, MAX_RATE_LIMIT_BACKOFF);
+        let mut slot = self
+            .api_backoff_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(now + clamped);
+    }
+
+    fn clear_api_backoff(&self) {
+        *self
+            .api_backoff_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     fn poll_auto_install(&self) {
@@ -189,8 +261,8 @@ impl UpdaterInner {
         Ok(())
     }
 
-    fn etag_for_check(&self, bypass_etag: bool) -> Option<String> {
-        if bypass_etag || self.lock_machine().ready_version().is_some() {
+    fn etag_for_check(&self, manual: bool) -> Option<String> {
+        if manual || self.lock_machine().ready_version().is_some() {
             return None;
         }
         self.last_etag
@@ -199,12 +271,20 @@ impl UpdaterInner {
             .clone()
     }
 
+    fn ready_cache_for_check(&self, manual: bool) -> Option<(Version, PathBuf)> {
+        if manual {
+            return None;
+        }
+        let m = self.lock_machine();
+        let version = m.ready_version()?.parse::<Version>().ok()?;
+        let path = m.installer()?.to_path_buf();
+        path.is_file().then_some((version, path))
+    }
+
     fn apply_check_reply(&self, reply: Result<CheckReply, UpdateError>) -> bool {
         let mut ready = false;
         let outcome = match reply {
-            Ok(CheckReply::Ready {
-                version, installer, ..
-            }) => {
+            Ok(CheckReply::Ready { version, installer }) => {
                 // Never cache the ETag of a newer release while still running an older version:
                 // otherwise a subsequent 304 Not Modified would look "up to date" and wipe Ready.
                 *self
@@ -212,6 +292,17 @@ impl UpdaterInner {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 log::info!("update {version} downloaded to {}", installer.display());
+                ready = true;
+                Outcome::Ready {
+                    version: version.to_string(),
+                    installer,
+                }
+            }
+            Ok(CheckReply::AlreadyReady { version, installer }) => {
+                log::debug!(
+                    "update check: {version} is already verified and ready at {}",
+                    installer.display()
+                );
                 ready = true;
                 Outcome::Ready {
                     version: version.to_string(),
@@ -291,7 +382,7 @@ impl UpdaterHandle {
             if self
                 .inner
                 .cmd_tx
-                .send(UpdaterCmd::RunCheck { bypass_etag: true })
+                .send(UpdaterCmd::RunCheck { manual: true })
                 .is_err()
             {
                 log::warn!("updater background thread is not running");
@@ -351,6 +442,7 @@ pub fn start_updater_with_options(options: UpdaterOptions) -> UpdaterHandle {
         machine: Mutex::new(Machine::new(options.current_version)),
         auto_install: Mutex::new(None),
         last_etag: Mutex::new(None),
+        api_backoff_until: Mutex::new(None),
         pause_auto_install: options.pause_auto_install,
         installing: AtomicBool::new(false),
         current_version: parsed_version,
@@ -360,6 +452,7 @@ pub fn start_updater_with_options(options: UpdaterOptions) -> UpdaterHandle {
         on_update_starting: options.on_update_starting,
         on_exit_for_update: options.on_exit_for_update,
     });
+    inner.record_diagnostics();
 
     let thread_inner = Arc::clone(&inner);
     let _ = std::thread::Builder::new()
@@ -404,10 +497,10 @@ pub fn start_updater_with_options(options: UpdaterOptions) -> UpdaterHandle {
 
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
-                        UpdaterCmd::RunCheck { bypass_etag } => {
+                        UpdaterCmd::RunCheck { manual } => {
                             let check_inner = Arc::clone(&thread_inner);
                             tokio::spawn(async move {
-                                run_check(&check_inner, bypass_etag).await;
+                                run_check(&check_inner, manual).await;
                             });
                         }
                         UpdaterCmd::PollAutoInstall => {
@@ -460,10 +553,78 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn format_local_ms(ms: u64) -> String {
+    match Local.timestamp_millis_opt(ms as i64).single() {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+        None => format!("{ms}ms"),
+    }
+}
+
+/// Inspect a non-success response from `api.github.com` and, if it indicates primary or secondary
+/// rate limiting (`429`, or `403` with `x-ratelimit-remaining: 0` or `retry-after`), return how
+/// long background checks should wait before calling the API again.
+fn detect_rate_limit_backoff(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    now_secs: u64,
+) -> Option<Duration> {
+    let retry_after_secs = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let remaining_zero = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim() == "0");
+
+    let is_rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && (remaining_zero || retry_after_secs.is_some()));
+
+    if !is_rate_limited {
+        return None;
+    }
+
+    let raw_secs = if let Some(secs) = retry_after_secs {
+        secs
+    } else if let Some(reset_epoch) = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        // Add a small buffer past GitHub's reset second so the next request lands cleanly.
+        reset_epoch.saturating_sub(now_secs).saturating_add(5)
+    } else {
+        DEFAULT_RATE_LIMIT_BACKOFF.as_secs()
+    };
+
+    let clamped = raw_secs.clamp(
+        MIN_RATE_LIMIT_BACKOFF.as_secs(),
+        MAX_RATE_LIMIT_BACKOFF.as_secs(),
+    );
+    Some(Duration::from_secs(clamped))
+}
+
+fn format_rate_limit_message(wait: Duration) -> String {
+    let mins = wait.as_secs().div_ceil(60).max(1);
+    format!("GitHub API rate limit reached (resets in ~{mins} min)")
+}
+
 enum CheckReply {
     NotModified,
     UpToDate {
         etag: Option<String>,
+    },
+    AlreadyReady {
+        version: Version,
+        installer: PathBuf,
     },
     Ready {
         version: Version,
@@ -471,10 +632,48 @@ enum CheckReply {
     },
 }
 
-async fn run_check(inner: &UpdaterInner, bypass_etag: bool) {
+/// Zero-API-quota stage-1 probe: `HEAD https://github.com/zbr79/UsageDeck/releases/latest`
+/// without following redirects. Returns the published latest [`Version`] from the `Location`
+/// header if available, or `None` to fall back to `api.github.com`.
+async fn probe_latest_version_web() -> Option<Version> {
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout(API_TIMEOUT)
+        .build()
+        .ok()?;
+    let resp = client.head(LATEST_RELEASE_WEB_URL).send().await.ok()?;
+    if !resp.status().is_redirection() {
+        log::debug!(
+            "web latest-release probe returned {} instead of redirect",
+            resp.status()
+        );
+        return None;
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())?;
+    let parsed = parse_release_tag_from_location(location);
+    if parsed.is_none() {
+        log::debug!("web latest-release redirect had non-release location: {location}");
+    }
+    parsed
+}
+
+async fn run_check(inner: &UpdaterInner, manual: bool) {
     let current = inner.current_version;
-    let cached_etag = inner.etag_for_check(bypass_etag);
-    let on_release = |version: Version| inner.update(|m| m.saw_release(version.to_string()));
+    let cached_etag = inner.etag_for_check(manual);
+    let ready_cache = inner.ready_cache_for_check(manual);
+    // Background checks honor API rate-limit backoff; manual checks are allowed to retry right
+    // away in case the user switched networks/VPNs.
+    let api_backoff = if manual {
+        None
+    } else {
+        inner.api_backoff_remaining(Instant::now())
+    };
+    let mut on_release = |version: Version| inner.update(|m| m.saw_release(version.to_string()));
     let on_download = |version: Version| {
         let ver = version.to_string();
         if let Some(cb) = &inner.on_update_starting {
@@ -482,19 +681,69 @@ async fn run_check(inner: &UpdaterInner, bypass_etag: bool) {
         }
         inner.update(|m| m.downloading(ver));
     };
-    let reply = check_latest(current, cached_etag.as_deref(), on_release, on_download).await;
+    let on_rate_limited = |wait: Duration| {
+        inner.record_api_backoff(wait, Instant::now());
+        inner.record_diagnostics();
+    };
+    let on_api_ok = || inner.clear_api_backoff();
+
+    let reply = check_latest(
+        current,
+        cached_etag.as_deref(),
+        ready_cache,
+        api_backoff,
+        &mut on_release,
+        on_download,
+        on_rate_limited,
+        on_api_ok,
+    )
+    .await;
     let ready = inner.apply_check_reply(reply);
     if ready {
         inner.poll_auto_install();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_latest(
     current: Version,
     cached_etag: Option<&str>,
-    on_release: impl FnOnce(Version),
+    ready_cache: Option<(Version, PathBuf)>,
+    api_backoff: Option<Duration>,
+    on_release: &mut impl FnMut(Version),
     on_download: impl FnOnce(Version),
+    on_rate_limited: impl FnOnce(Duration),
+    on_api_ok: impl FnOnce(),
 ) -> Result<CheckReply, UpdateError> {
+    // Stage 1: zero-API-quota HEAD redirect probe on github.com.
+    let web_version = probe_latest_version_web().await;
+    if let Some(latest) = web_version {
+        on_release(latest);
+        if !is_newer(current, latest) {
+            return Ok(CheckReply::UpToDate { etag: None });
+        }
+        if let Some((ready_ver, installer)) = ready_cache {
+            if ready_ver == latest && installer.is_file() {
+                return Ok(CheckReply::AlreadyReady {
+                    version: ready_ver,
+                    installer,
+                });
+            }
+        }
+        log::info!(
+            "update check (web): newer release v{latest} detected (running v{current}); fetching verified metadata"
+        );
+    }
+
+    // Stage 2: hit api.github.com only when a newer release exists (or web probe was unavailable).
+    if let Some(wait) = api_backoff {
+        log::debug!(
+            "skipping GitHub API update check while rate-limit backoff active (~{}s remaining)",
+            wait.as_secs()
+        );
+        return Err(UpdateError::RateLimited(format_rate_limit_message(wait)));
+    }
+
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
@@ -505,14 +754,24 @@ async fn check_latest(
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         // Dedicated timeout for the metadata call; the client's 10 min limit is for the download.
         .timeout(API_TIMEOUT);
-    if let Some(etag) = cached_etag {
-        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    // Only send If-None-Match when falling back without a web-probe version; if Stage 1 already
+    // proved a newer release exists, always fetch the full JSON with its SHA-256 digest.
+    if web_version.is_none() {
+        if let Some(etag) = cached_etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
     }
     let resp = req.send().await?;
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        on_api_ok();
         return Ok(CheckReply::NotModified);
     }
+    if let Some(wait) = detect_rate_limit_backoff(resp.status(), resp.headers(), now_unix_secs()) {
+        on_rate_limited(wait);
+        return Err(UpdateError::RateLimited(format_rate_limit_message(wait)));
+    }
     let resp = resp.error_for_status()?;
+    on_api_ok();
     let etag = resp
         .headers()
         .get(reqwest::header::ETAG)
@@ -578,6 +837,8 @@ fn write_verified_installer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+    use reqwest::StatusCode;
     use sha2::{Digest, Sha256};
 
     fn v(major: u64, minor: u64, patch: u64) -> Version {
@@ -611,6 +872,7 @@ mod tests {
             machine: Mutex::new(Machine::new("2.0.0".into())),
             auto_install: Mutex::new(None),
             last_etag: Mutex::new(None),
+            api_backoff_until: Mutex::new(None),
             pause_auto_install,
             installing: AtomicBool::new(false),
             current_version: v(2, 0, 0),
@@ -786,11 +1048,115 @@ mod tests {
             Phase::Ready { ref version, .. } if version == "2.1.0"
         ));
 
+        // AlreadyReady (from Stage 1 web probe while Settings is open) preserves Ready cleanly.
+        assert!(inner.update(|m| m.begin(Trigger::Background)));
+        assert!(inner.apply_check_reply(Ok(CheckReply::AlreadyReady {
+            version: v(2, 1, 0),
+            installer: PathBuf::from("C:/Temp/UsageDeck-2.1.0-setup.exe"),
+        })));
+        assert!(matches!(
+            inner.status().phase,
+            Phase::Ready { ref version, .. } if version == "2.1.0"
+        ));
+
         // Unpausing auto-install immediately dispatches PollAutoInstall.
         let handle = UpdaterHandle {
             inner: Arc::new(inner),
         };
         handle.set_pause_auto_install(false);
         assert_eq!(rx.try_recv().ok(), Some(UpdaterCmd::PollAutoInstall));
+    }
+
+    #[test]
+    fn detects_github_rate_limit_headers_and_clamps_backoff() {
+        let now = 1_700_000_000u64;
+
+        // Primary 403 rate limit with x-ratelimit-remaining: 0 and reset 20 min away.
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        h.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_str(&(now + 1200).to_string()).unwrap(),
+        );
+        let wait = detect_rate_limit_backoff(StatusCode::FORBIDDEN, &h, now).unwrap();
+        assert_eq!(wait, Duration::from_secs(1205));
+        assert_eq!(
+            format_rate_limit_message(wait),
+            "GitHub API rate limit reached (resets in ~21 min)"
+        );
+
+        // Past reset (clock skew) clamps up to 60s minimum.
+        let mut h_past = HeaderMap::new();
+        h_past.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        h_past.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_str(&(now - 10).to_string()).unwrap(),
+        );
+        assert_eq!(
+            detect_rate_limit_backoff(StatusCode::FORBIDDEN, &h_past, now),
+            Some(MIN_RATE_LIMIT_BACKOFF)
+        );
+
+        // Absurdly distant reset clamps down to MAX_RATE_LIMIT_BACKOFF (65 min).
+        let mut h_far = HeaderMap::new();
+        h_far.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        h_far.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_str(&(now + 99_999).to_string()).unwrap(),
+        );
+        assert_eq!(
+            detect_rate_limit_backoff(StatusCode::FORBIDDEN, &h_far, now),
+            Some(MAX_RATE_LIMIT_BACKOFF)
+        );
+
+        // Secondary 429 rate limit with Retry-After.
+        let mut h_429 = HeaderMap::new();
+        h_429.insert(RETRY_AFTER, HeaderValue::from_static("180"));
+        assert_eq!(
+            detect_rate_limit_backoff(StatusCode::TOO_MANY_REQUESTS, &h_429, now),
+            Some(Duration::from_secs(180))
+        );
+
+        // 429 with no headers uses default backoff.
+        assert_eq!(
+            detect_rate_limit_backoff(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), now),
+            Some(DEFAULT_RATE_LIMIT_BACKOFF)
+        );
+
+        // Non-rate-limit 403 (remaining > 0, no Retry-After) and 404 return None.
+        let mut h_other_403 = HeaderMap::new();
+        h_other_403.insert("x-ratelimit-remaining", HeaderValue::from_static("45"));
+        assert_eq!(
+            detect_rate_limit_backoff(StatusCode::FORBIDDEN, &h_other_403, now),
+            None
+        );
+        assert_eq!(
+            detect_rate_limit_backoff(StatusCode::NOT_FOUND, &HeaderMap::new(), now),
+            None
+        );
+    }
+
+    #[test]
+    fn api_backoff_tracks_remaining_time_and_clears_on_expiry_or_success() {
+        let pause = Arc::new(AtomicBool::new(false));
+        let (inner, _rx) = test_inner(false, pause, None);
+        let t0 = Instant::now();
+
+        assert_eq!(inner.api_backoff_remaining(t0), None);
+        inner.record_api_backoff(Duration::from_secs(300), t0);
+        assert_eq!(
+            inner.api_backoff_remaining(t0 + Duration::from_secs(60)),
+            Some(Duration::from_secs(240))
+        );
+        // After expiry, clears automatically.
+        assert_eq!(
+            inner.api_backoff_remaining(t0 + Duration::from_secs(301)),
+            None
+        );
+
+        // Explicit clear (on API success) drops active backoff immediately.
+        inner.record_api_backoff(Duration::from_secs(300), t0);
+        inner.clear_api_backoff();
+        assert_eq!(inner.api_backoff_remaining(t0), None);
     }
 }

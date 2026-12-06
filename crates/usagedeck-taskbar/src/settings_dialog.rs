@@ -38,7 +38,9 @@ use usagedeck_core::store::{
     normalize_ymd_date, read_json, write_json_atomic, Account, CredentialVault, Settings, Store,
     WidgetProvider, OPENCODE_KEY_PREFIXES, SEEN_ACCOUNTS_FILE, USAGE_CACHE_FILE,
 };
-use usagedeck_core::updater::release::{is_newer, parse_release, Version};
+use usagedeck_core::updater::release::{
+    is_newer, parse_release, parse_release_tag_from_location, Version,
+};
 use usagedeck_core::view::{
     cached_settings_snapshot, poll_settings_snapshot, ProviderKind, SettingsSnapshot,
 };
@@ -92,6 +94,7 @@ const MENU_SET_SUB_END: usize = 4008;
 
 const MAX_KEY_LENGTH: usize = 512;
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/zbr79/UsageDeck/releases/latest";
+const LATEST_RELEASE_WEB_URL: &str = "https://github.com/zbr79/UsageDeck/releases/latest";
 const USER_AGENT: &str = "UsageDeck-updater";
 const SETTINGS_WINDOW_FILE: &str = "settings-window.json";
 
@@ -182,11 +185,11 @@ pub fn is_valid_opencode_key(key: &str) -> bool {
 }
 
 /// Update the version/update status label on an open Settings window from any thread.
-pub fn set_update_status_text(text: &str) {
+pub fn set_update_status_text(text: &str, checking: bool) {
     if let Ok(mut slot) = LATEST_UPDATE_STATUS.lock() {
         *slot = Some(text.to_string());
     }
-    post_update_status(text.to_string(), false);
+    post_update_status(text.to_string(), checking);
 }
 
 /// Signal whether an update is downloaded and ready to install from any thread.
@@ -782,7 +785,27 @@ fn run_builtin_update_check() {
             let data_dir = default_data_dir().unwrap_or_else(std::env::temp_dir);
             let core = Core::new(Store::new(data_dir, Box::new(CredentialVault)));
 
-            let outcome = rt.block_on(async {
+            let outcome: Result<Version, String> = rt.block_on(async {
+                if let Ok(no_redir) = reqwest::Client::builder()
+                    .user_agent(USER_AGENT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(20))
+                    .build()
+                {
+                    if let Ok(resp) = no_redir.head(LATEST_RELEASE_WEB_URL).send().await {
+                        if resp.status().is_redirection() {
+                            if let Some(ver) = resp
+                                .headers()
+                                .get(reqwest::header::LOCATION)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_release_tag_from_location)
+                            {
+                                return Ok(ver);
+                            }
+                        }
+                    }
+                }
+
                 let resp = core
                     .http
                     .get(LATEST_RELEASE_URL)
@@ -795,14 +818,16 @@ fn run_builtin_update_check() {
                     .error_for_status()
                     .map_err(|e| format!("GitHub error: {e}"))?;
                 let body = resp.text().await.map_err(|e| format!("read error: {e}"))?;
-                parse_release(&body).map_err(|e| e.to_string())
+                parse_release(&body)
+                    .map(|r| r.version)
+                    .map_err(|e| e.to_string())
             });
 
             match outcome {
-                Ok(release) => {
+                Ok(latest_ver) => {
                     if let Some(cur) = current_ver {
-                        if is_newer(cur, release.version) {
-                            let ver_str = release.version.to_string();
+                        if is_newer(cur, latest_ver) {
+                            let ver_str = latest_ver.to_string();
                             set_update_ready(Some(&ver_str));
                             post_update_status(
                                 format!("Update v{ver_str} available (current v{current_raw})"),
