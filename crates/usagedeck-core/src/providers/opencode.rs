@@ -274,6 +274,11 @@ static CACHE: LazyLock<CachedProvider<OpenCodeUsage>> = LazyLock::new(|| {
     )
 });
 
+/// Invalidate OpenCode's in-memory TTL cache so an explicit Refresh now fetches live data.
+pub fn clear_cache() {
+    CACHE.invalidate(None);
+}
+
 fn with_state<R>(email: &str, f: impl FnOnce(&mut AccountState) -> R) -> R {
     let mut map = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(map.entry(email.to_string()).or_default())

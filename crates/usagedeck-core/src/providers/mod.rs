@@ -21,6 +21,17 @@ pub mod grok;
 pub mod opencode;
 pub mod util;
 
+/// Invalidate all providers' in-memory TTL caches so an explicit "Refresh now" action fetches
+/// live data immediately (429 rate-limit backoffs remain respected).
+pub fn clear_all_caches() {
+    claude::clear_cache();
+    codex::clear_cache();
+    cursor::clear_cache();
+    grok::clear_cache();
+    opencode::clear_cache();
+    antigravity::clear_cache();
+}
+
 use crate::store::{read_json, write_json_atomic};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};

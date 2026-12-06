@@ -510,6 +510,11 @@ pub fn open_cursor() -> Result<(), String> {
 static CACHE: LazyLock<CachedProvider<CursorUsage>> =
     LazyLock::new(|| CachedProvider::new(SECTION, Duration::from_secs(30), None));
 
+/// Invalidate Cursor's in-memory TTL cache so an explicit Refresh now fetches live data.
+pub fn clear_cache() {
+    CACHE.invalidate(None);
+}
+
 /// Cached short-lived access token exchanged from a Cursor API key:
 /// `(api_key_hash, access_token, expires_at)`.
 static EXCHANGED_TOKEN: Mutex<Option<(String, String, Instant)>> = Mutex::new(None);

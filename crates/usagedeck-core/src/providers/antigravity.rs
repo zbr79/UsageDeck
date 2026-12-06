@@ -60,7 +60,7 @@ const DAILY_MODELS_URL: &str =
     "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
 const PROD_MODELS_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
 const DEFAULT_PROJECT_ID: &str = "aicode-consumers";
-const USER_AGENT: &str = "antigravity/hub/2.34.0 (aidev_client; os_type=win32; arch=amd64)";
+const USER_AGENT: &str = "antigravity/hub/2.38.0 (aidev_client; os_type=win32; arch=amd64)";
 const LOCAL_RPC_SERVICE: &str = "/exa.language_server_pb.LanguageServerService";
 const LOCAL_RPC_BODY: &str =
     r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#;
@@ -1694,7 +1694,11 @@ fn model_pool_name(label_or_id: &str) -> Option<&'static str> {
     let lower = label_or_id.to_ascii_lowercase();
     if lower.contains("argon") {
         Some("Gemini 4 Argon")
-    } else if lower.contains("gemini") {
+    } else if lower.contains("gemini")
+        || lower.contains("neon")
+        || lower.contains("carbon")
+        || lower.contains("hydrogen")
+    {
         Some("Gemini")
     } else if lower.contains("claude")
         || lower.contains("sonnet")
@@ -1707,6 +1711,10 @@ fn model_pool_name(label_or_id: &str) -> Option<&'static str> {
     }
 }
 
+/// Minimum plausible real reset timestamp (2000-01-01T00:00:00Z).
+/// `agy 1.5.22+` emits `"1970-01-01T00:00:00Z"` as a sentinel for untouched 100% buckets.
+const MIN_VALID_RESET_UNIX_SECS: i64 = 946_684_800;
+
 fn sanitize_reset_time(
     raw_reset: Option<DateTime<Utc>>,
     remaining_fraction: f64,
@@ -1715,6 +1723,9 @@ fn sanitize_reset_time(
     now: DateTime<Utc>,
 ) -> Option<String> {
     raw_reset.and_then(|reset_dt| {
+        if reset_dt.timestamp() < MIN_VALID_RESET_UNIX_SECS {
+            return None;
+        }
         let untouched = (remaining_fraction - 1.0).abs() < 1e-9;
         if untouched && !has_description {
             let expected = now + kind.duration();
@@ -1737,7 +1748,11 @@ fn parse_bucket(bucket: &Value, now: DateTime<Utc>) -> Option<ParsedBucket> {
             .and_then(Value::as_str),
         obj.get("bucketId")
             .or_else(|| obj.get("bucket_id"))
+            .or_else(|| obj.get("id"))
             .or_else(|| obj.get("displayName"))
+            .or_else(|| obj.get("display_name"))
+            .or_else(|| obj.get("name"))
+            .or_else(|| obj.get("label"))
             .and_then(Value::as_str),
     )?;
     let raw_reset = obj
@@ -1749,7 +1764,8 @@ fn parse_bucket(bucket: &Value, now: DateTime<Utc>) -> Option<ParsedBucket> {
         })
         .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-        .map(|d| d.with_timezone(&Utc));
+        .map(|d| d.with_timezone(&Utc))
+        .filter(|d| d.timestamp() >= MIN_VALID_RESET_UNIX_SECS);
 
     let remaining_fraction = match obj
         .get("remainingFraction")
@@ -1764,7 +1780,7 @@ fn parse_bucket(bucket: &Value, now: DateTime<Utc>) -> Option<ParsedBucket> {
         .filter(|v| v.is_finite())
     {
         Some(f) => f.clamp(0.0, 1.0),
-        // Protobuf3 JSON omits zero-valued float fields: an active bucket with a resetTime
+        // Protobuf3 JSON omits zero-valued float fields: an active bucket with a real resetTime
         // and omitted remainingFraction means 0% remaining (100% used).
         None if raw_reset.is_some() => 0.0,
         None => return None,
@@ -1777,7 +1793,8 @@ fn parse_bucket(bucket: &Value, now: DateTime<Utc>) -> Option<ParsedBucket> {
         .is_some_and(|s| !s.trim().is_empty());
 
     // For an untouched bucket (remainingFraction == 1.0, no description), Google returns a rolling
-    // resetTime ≈ now + window. Drop that synthetic rolling timestamp so idle bars stay clean.
+    // resetTime ≈ now + window (or 1970 epoch on agy 1.5.22+). Drop synthetic timestamps so idle
+    // bars stay clean.
     let resets_at = sanitize_reset_time(raw_reset, remaining_fraction, has_description, kind, now);
 
     Some(ParsedBucket {
@@ -1871,6 +1888,23 @@ fn has_primary_gemini_group(usage: &AntigravityUsage) -> bool {
         let lower = g.name.to_ascii_lowercase();
         lower.contains("gemini") && !lower.contains("argon")
     })
+}
+
+fn has_primary_gemini_five_hour(usage: &AntigravityUsage) -> bool {
+    usage.groups.iter().any(|g| {
+        let lower = g.name.to_ascii_lowercase();
+        lower.contains("gemini") && !lower.contains("argon") && g.five_hour_percent.is_some()
+    })
+}
+
+/// True when `cloudcode-pa.googleapis.com` returned a mismatched/partial consumer stub where
+/// the main Gemini group lacks a 5-hour bucket even though a peer group (e.g. Claude & GPT)
+/// includes one. In that case `daily-cloudcode-pa.googleapis.com` often holds the real live
+/// Gemini 5h + weekly buckets.
+fn prod_gemini_looks_incomplete(usage: &AntigravityUsage) -> bool {
+    has_primary_gemini_group(usage)
+        && !has_primary_gemini_five_hour(usage)
+        && usage.groups.iter().any(|g| g.five_hour_percent.is_some())
 }
 
 fn max_usage_percent(usage: &AntigravityUsage) -> f64 {
@@ -2497,6 +2531,23 @@ async fn fetch_cloud_for_cred(
                     merge_usage(&mut prod, daily);
                     return Ok((prod, "prod+daily"));
                 }
+            } else if prod_gemini_looks_incomplete(&prod) {
+                // `cloudcode-pa` can return a mismatched stub (`Gemini: 5h -, weekly 100%`)
+                // while `daily-cloudcode-pa` carries the real live 5h + weekly Gemini buckets.
+                if let Ok(daily) = post_quota_summary(
+                    http,
+                    DAILY_QUOTA_URL,
+                    &cred.access_token,
+                    email,
+                    cred.project_id.as_deref(),
+                    expired_hint,
+                )
+                .await
+                {
+                    if has_primary_gemini_five_hour(&daily) {
+                        return Ok((daily, "daily"));
+                    }
+                }
             } else if max_usage_percent(&prod) < 1.5 {
                 // If prod looks untouched (< 1.5%), check daily once in case this account runs on
                 // a daily/canary Antigravity build whose real usage lives on `daily-cloudcode-pa`.
@@ -2663,19 +2714,30 @@ pub fn parse_agy_json_output(
         return None;
     }
 
-    let parsed: Value = serde_json::from_str(trimmed).ok().or_else(|| {
-        trimmed
-            .lines()
-            .rev()
-            .map(str::trim)
-            .filter(|l| l.starts_with('{') && l.ends_with('}'))
-            .find_map(|l| serde_json::from_str::<Value>(l).ok())
-    })?;
+    let parsed: Value = serde_json::from_str(trimmed)
+        .ok()
+        .or_else(|| {
+            trimmed
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|l| l.starts_with('{') && l.ends_with('}'))
+                .find_map(|l| serde_json::from_str::<Value>(l).ok())
+        })
+        .or_else(|| {
+            let start = trimmed.find('{')?;
+            let end = trimmed.rfind('}')?;
+            (end > start)
+                .then(|| serde_json::from_str::<Value>(&trimmed[start..=end]).ok())
+                .flatten()
+        })?;
 
     for candidate in [
         parsed.pointer("/command/data"),
         parsed.pointer("/data"),
         parsed.pointer("/result"),
+        parsed.pointer("/usage"),
+        parsed.pointer("/quota"),
         Some(&parsed),
     ]
     .into_iter()
@@ -2988,13 +3050,15 @@ async fn run_agy_command(
     bin: PathBuf,
     args: &'static [&'static str],
     json_mode: bool,
+    timeout_secs: u64,
 ) -> AgyAttempt {
     let waited = tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(timeout_secs),
         tokio::task::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(&bin);
             cmd.args(args)
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+                .env("AGY_CLI_NONINTERACTIVE_HEADLESS", "1")
                 .current_dir(std::env::temp_dir())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
@@ -3052,7 +3116,20 @@ async fn fetch_via_agy_cli(
         return Err("not installed".into());
     };
 
-    // Prefer structured JSON mode (`-p /usage` last, auto-update disabled).
+    // 1. Prefer the dedicated `agy usage --json` subcommand (added in `agy 1.5.22`): queries live
+    //    quota directly without spinning up a conversation or risking mismatched consumer hosts.
+    match run_agy_command(bin.clone(), &["usage", "--json"], true, 20).await {
+        AgyAttempt::Ok(mut usage, _) => {
+            if usage.email.is_none() {
+                usage.email = email;
+            }
+            return Ok((usage, "usage --json"));
+        }
+        AgyAttempt::TimedOut => return Err("timeout".into()),
+        AgyAttempt::Failed(_) => {}
+    }
+
+    // 2. Fallback to print-mode JSON (`agy 1.1.11 .. 1.5.21`, `-p /usage` last).
     match run_agy_command(
         bin.clone(),
         &[
@@ -3064,6 +3141,7 @@ async fn fetch_via_agy_cli(
             "/usage",
         ],
         true,
+        30,
     )
     .await
     {
@@ -3077,8 +3155,8 @@ async fn fetch_via_agy_cli(
         AgyAttempt::Failed(_) => {}
     }
 
-    // Fallback to plain-text TSV mode for older `agy` versions without `--output-format json`.
-    match run_agy_command(bin, &["--print-timeout", "25s", "-p", "/usage"], false).await {
+    // 3. Fallback to plain-text TSV mode for older `agy` versions without `--output-format json`.
+    match run_agy_command(bin, &["--print-timeout", "25s", "-p", "/usage"], false, 30).await {
         AgyAttempt::Ok(mut usage, mode) => {
             if usage.email.is_none() {
                 usage.email = email;
@@ -3144,7 +3222,7 @@ async fn fetch(
                         );
                         return Ok(usage);
                     }
-                    // Local GetUserStatus succeeded (5-hour live pools) — keep it and try cloud/CLI
+                    // Local GetUserStatus succeeded (5-hour live pools) — keep it and try CLI/cloud
                     // once to enrich weekly limits.
                     local_partial = Some(usage);
                     break;
@@ -3153,8 +3231,40 @@ async fn fetch(
         }
     }
 
+    // 2. Prefer official `agy` CLI (`agy usage --json` / `-p /usage`) whenever installed — it uses
+    //    the account's real project, real quota host, and refreshes expired OAuth tokens cleanly,
+    //    avoiding mismatched/partial `cloudcode-pa` consumer stubs on Antigravity 2.34–2.38+.
+    let mut agy_failed_signin = false;
+    if has_agy_bin {
+        match fetch_via_agy_cli(agy_bin, fallback_email.clone()).await {
+            Ok((usage, mode)) => {
+                trace.push(format!("agy CLI -> ok ({mode})"));
+                if let Some(local) = local_partial {
+                    let mut combined = local;
+                    merge_usage(&mut combined, usage);
+                    finish(
+                        &mut diag_lines,
+                        &trace,
+                        "ok (local + agy CLI)",
+                        Some(&combined),
+                        None,
+                    );
+                    return Ok(combined);
+                }
+                finish(&mut diag_lines, &trace, "ok (agy CLI)", Some(&usage), None);
+                return Ok(usage);
+            }
+            Err(reason) => {
+                if reason != "timeout" {
+                    agy_failed_signin = true;
+                }
+                trace.push(format!("agy CLI -> {reason}"));
+            }
+        }
+    }
+
     // Partition discovered tokens into unexpired first, then known-expired as a last-resort
-    // fallback (avoids burning round trips on expired tokens before trying `agy` CLI).
+    // fallback.
     let mut fresh_creds: Vec<(usize, &AntigravityCredential)> = Vec::new();
     let mut expired_creds: Vec<(usize, &AntigravityCredential)> = Vec::new();
     for (idx, cred) in creds.iter().enumerate() {
@@ -3167,7 +3277,7 @@ async fn fetch(
 
     let mut last_err = ProviderError::AuthRejected;
 
-    // 2. Cloud API across unexpired read-only tokens (state.vscdb, Credential Manager, files).
+    // 3. Cloud API fallback across unexpired read-only tokens (state.vscdb, Credential Manager, files).
     for (cred_num, cred) in fresh_creds {
         let email = cred
             .email
@@ -3177,29 +3287,7 @@ async fn fetch(
         match fetch_cloud_for_cred(&http, cred, email, false).await {
             Ok((mut cloud_usage, source)) => {
                 trace.push(format!("cloud cred#{cred_num} ({source}) -> ok"));
-                // Safety net: if a cloud reply looks nearly empty (< 2% across all pools) while
-                // `agy` CLI is installed, cross-check `agy` once so a mismatched default project
-                // or backend bucket can never snap live usage down to 0%/1%.
-                let mut outcome_label = format!("ok (cloud:{source})");
-                if max_usage_percent(&cloud_usage) < 2.0 && agy_bin.is_some() {
-                    match fetch_via_agy_cli(agy_bin.clone(), fallback_email.clone()).await {
-                        Ok((agy_usage, mode)) => {
-                            if max_usage_percent(&agy_usage) > max_usage_percent(&cloud_usage) + 1.0
-                            {
-                                trace.push(format!(
-                                    "agy CLI -> ok ({mode}; overrode near-empty cloud)"
-                                ));
-                                cloud_usage = agy_usage;
-                                outcome_label = "ok (agy CLI)".to_string();
-                            } else {
-                                trace.push(format!("agy CLI -> ok ({mode}; confirmed cloud)"));
-                            }
-                        }
-                        Err(reason) => {
-                            trace.push(format!("agy CLI verify -> {reason}"));
-                        }
-                    }
-                }
+                let outcome_label = format!("ok (cloud:{source})");
                 if let Some(local) = local_partial {
                     let mut combined = local;
                     merge_usage(&mut combined, cloud_usage);
@@ -3243,35 +3331,6 @@ async fn fetch(
                 trace.push(format!("cloud cred#{cred_num} -> {}", e.detail));
                 last_err = e.err;
             }
-        }
-    }
-
-    // 3. Official `agy` CLI (`--output-format json -p /usage`) — handles Antigravity 2.34+ where
-    //    `language_server.exe` moved its CSRF token to stdin and cached desktop access tokens expire.
-    let mut agy_failed_signin = false;
-    match fetch_via_agy_cli(agy_bin, fallback_email.clone()).await {
-        Ok((usage, mode)) => {
-            trace.push(format!("agy CLI -> ok ({mode})"));
-            if let Some(local) = local_partial {
-                let mut combined = local;
-                merge_usage(&mut combined, usage);
-                finish(
-                    &mut diag_lines,
-                    &trace,
-                    "ok (local + agy CLI)",
-                    Some(&combined),
-                    None,
-                );
-                return Ok(combined);
-            }
-            finish(&mut diag_lines, &trace, "ok (agy CLI)", Some(&usage), None);
-            return Ok(usage);
-        }
-        Err(reason) => {
-            if has_agy_bin && reason != "timeout" {
-                agy_failed_signin = true;
-            }
-            trace.push(format!("agy CLI -> {reason}"));
         }
     }
 
@@ -4187,5 +4246,102 @@ Gemini 4 Argon\tGemini 4 Argon Weekly Limit\t100%\t2026-12-01T05:16:42Z
             format_usage_groups_diag(&full),
             "Groups: Gemini (5h 38%, weekly 93%) | Claude & GPT (5h 100%, weekly 50%)"
         );
+
+        let incomplete_prod = AntigravityUsage {
+            five_hour_percent: Some(0.0),
+            weekly_percent: Some(100.0),
+            groups: vec![
+                AntigravityQuotaGroup {
+                    name: "Gemini".to_string(),
+                    five_hour_percent: None,
+                    weekly_percent: Some(100.0),
+                    ..AntigravityQuotaGroup::default()
+                },
+                AntigravityQuotaGroup {
+                    name: "Claude & GPT".to_string(),
+                    five_hour_percent: Some(0.0),
+                    weekly_percent: Some(0.0),
+                    ..AntigravityQuotaGroup::default()
+                },
+            ],
+            ..AntigravityUsage::default()
+        };
+        assert!(prod_gemini_looks_incomplete(&incomplete_prod));
+        assert!(!prod_gemini_looks_incomplete(&full));
+    }
+
+    #[test]
+    fn agy_usage_json_parses_id_fields_and_drops_1970_epoch_sentinels() {
+        let now = utc("2026-12-05T16:19:00Z");
+        let payload = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "remaining_fraction": 0.98,
+                                    "reset_time": "2026-12-12T15:19:00Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "remaining_fraction": 0.92,
+                                    "reset_time": "2026-12-05T20:48:00Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let usage = parse_agy_json_output(&payload, Some("dev@example.com".into()), now)
+            .expect("parses agy usage --json even without explicit window field");
+        assert_eq!(usage.groups.len(), 2);
+        let gemini = &usage.groups[0];
+        assert_eq!(gemini.name, "Gemini");
+        assert!((gemini.five_hour_percent.unwrap() - 8.0).abs() < 1e-6);
+        assert!((gemini.weekly_percent.unwrap() - 2.0).abs() < 1e-6);
+        assert!(gemini.five_hour_resets_at.is_some());
+        assert!(gemini.weekly_resets_at.is_some());
+
+        let claude_gpt = &usage.groups[1];
+        assert_eq!(claude_gpt.name, "Claude & GPT");
+        assert!((claude_gpt.five_hour_percent.unwrap() - 0.0).abs() < 1e-6);
+        assert!((claude_gpt.weekly_percent.unwrap() - 0.0).abs() < 1e-6);
+        // 1970-01-01T00:00:00Z sentinel must be stripped so idle bars don't show bogus reset times.
+        assert!(claude_gpt.five_hour_resets_at.is_none());
+        assert!(claude_gpt.weekly_resets_at.is_none());
+
+        // An unstarted bucket with 1970 sentinel AND omitted remaining_fraction must NOT become 100% used.
+        let unstarted = json!({
+            "id": "gemini-5h",
+            "reset_time": "1970-01-01T00:00:00Z"
+        });
+        assert!(parse_bucket(&unstarted, now).is_none());
     }
 }

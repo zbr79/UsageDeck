@@ -344,6 +344,11 @@ fn read_codex_account() -> Option<CodexAccount> {
 static CACHE: LazyLock<CachedProvider<CodexUsage>> =
     LazyLock::new(|| CachedProvider::new(SECTION, Duration::from_secs(30), None));
 
+/// Invalidate Codex's in-memory TTL cache so an explicit Refresh now fetches live data.
+pub fn clear_cache() {
+    CACHE.invalidate(None);
+}
+
 async fn fetch_usage(
     http: &reqwest::Client,
     account: &CodexAccount,
