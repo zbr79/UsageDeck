@@ -51,6 +51,11 @@ static CACHE: LazyLock<CachedProvider<ClaudeUsage>> = LazyLock::new(|| {
     )
 });
 
+/// Invalidate Claude's in-memory TTL cache so an explicit Refresh now fetches live data.
+pub fn clear_cache() {
+    CACHE.invalidate(None);
+}
+
 // ---- JSON shapes (lib/types.ts) -------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

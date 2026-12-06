@@ -256,6 +256,7 @@ fn meter_window_tag(label: &str) -> &str {
         "5h" | "Rolling" => "R",
         "Weekly" => "W",
         "Monthly" => "M",
+        "Fable" | "fable" => "Fab",
         other => other,
     }
 }
@@ -1737,11 +1738,17 @@ impl Renderer {
                 ..pal.muted
             };
 
-            // Top row: `R`/`W` tag on the left, `%` (or `FULL` badge) on the right.
-            let pct_w = 33.0;
+            // Top row: `R`/`W`/`Fab` tag on the left, `%` (or `FULL` badge) on the right.
+            let pct_w = if tag.len() >= 3 { 31.0 } else { 33.0 };
             let left_w = (m.w - pct_w).max(16.0);
             if meter_style == TaskbarMeterStyle::TintedTag {
-                let chip_w = if tag.len() <= 1 { 12.5 } else { 17.5 };
+                let chip_w = if tag.len() <= 1 {
+                    12.5
+                } else if tag.len() == 2 {
+                    17.5
+                } else {
+                    23.0
+                };
                 let chip_rect = DipRect {
                     x: m.x,
                     y: m.y + 1.5,
@@ -2662,5 +2669,13 @@ mod tests {
         assert!((slots[1].rect.w - 50.0).abs() < 1e-3);
         assert!((slots[2].rect.x - (217.0 - expected_delta)).abs() < 1e-3);
         assert!((slots[2].meter_rects[0].x - (241.0 - expected_delta)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn meter_window_tag_shortens_fable_to_fab() {
+        assert_eq!(meter_window_tag("5h"), "R");
+        assert_eq!(meter_window_tag("Weekly"), "W");
+        assert_eq!(meter_window_tag("Monthly"), "M");
+        assert_eq!(meter_window_tag("Fable"), "Fab");
     }
 }

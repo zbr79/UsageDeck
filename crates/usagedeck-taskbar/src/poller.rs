@@ -294,7 +294,19 @@ pub fn start_poller(
                         shared.set(snap);
                         post_snapshot_ready(target_hwnd);
                     }
-                    Ok(PollerCmd::RefreshNow) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                    Ok(PollerCmd::RefreshNow) => {
+                        usagedeck_core::providers::clear_all_caches();
+                        let snap = rt.block_on(poll_snapshot(&core));
+                        if cursor_burst_until.is_some() && cursor_signed_in(&snap) {
+                            cursor_burst_until = None;
+                        }
+                        if antigravity_burst_until.is_some() && antigravity_ready(&snap) {
+                            antigravity_burst_until = None;
+                        }
+                        shared.set(snap);
+                        post_snapshot_ready(target_hwnd);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
                         if antigravity_burst_until.is_some() {
                             usagedeck_core::providers::antigravity::clear_cache();
                         }

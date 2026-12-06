@@ -35,6 +35,11 @@ const XAI_AUTH_KEYS: [&str; 2] = [
 static CACHE: LazyLock<CachedProvider<GrokUsage>> =
     LazyLock::new(|| CachedProvider::new(SECTION, Duration::from_secs(30), None));
 
+/// Invalidate Grok's in-memory TTL cache so an explicit Refresh now fetches live data.
+pub fn clear_cache() {
+    CACHE.invalidate(None);
+}
+
 /// `GrokUsage` in lib/types.ts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
