@@ -3692,6 +3692,8 @@ fn build_diagnostics_text(
          System: {system}\n\
          Generated: {generated}"
     );
+    let updater_report =
+        crate::updater::status::last_diag_report().unwrap_or_else(|| "Not started".to_string());
     let sections = [
         ("Providers", providers_summary.as_str()),
         ("Antigravity", antigravity_report.as_str()),
@@ -3699,6 +3701,7 @@ fn build_diagnostics_text(
         ("Claude spend", spend_report),
         ("Claude resets", claude_resets.as_str()),
         ("Codex resets", codex_resets.as_str()),
+        ("Updater", updater_report.as_str()),
     ];
     let mut blocks = Vec::with_capacity(1 + sections.len());
     blocks.push(header);

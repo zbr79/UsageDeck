@@ -101,17 +101,39 @@ fn main() {
     // Start the pure-Rust background auto-updater; downloads silently in the background and pauses
     // silent restart while Settings is open.
     let pause_flag = Arc::new(AtomicBool::new(false));
+    let last_phase = std::sync::Mutex::new(updater::Phase::Idle);
     let updater_handle = updater::start_updater_with_options(updater::UpdaterOptions {
         pause_auto_install: pause_flag,
         on_update_starting: None,
-        on_status_change: Some(Arc::new(|status| {
+        on_status_change: Some(Arc::new(move |status| {
             let text = format_update_status(status);
-            settings_dialog::set_update_status_text(&text);
+            let checking = matches!(
+                status.phase,
+                updater::Phase::Checking | updater::Phase::Downloading { .. }
+            );
+            settings_dialog::set_update_status_text(&text, checking);
             let ready_ver = match &status.phase {
                 updater::Phase::Ready { version, .. } => Some(version.as_str()),
                 _ => None,
             };
             settings_dialog::set_update_ready(ready_ver);
+
+            let phase_changed = {
+                let mut prev = last_phase
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *prev != status.phase {
+                    *prev = status.phase.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if phase_changed && !settings_dialog::is_settings_open() {
+                if let Some(toast) = toast_for_update_phase(status) {
+                    window::post_toast_from_any_thread(toast);
+                }
+            }
         })),
         ..Default::default()
     });
@@ -188,9 +210,26 @@ fn format_update_status(status: &updater::UpdateStatus) -> String {
     }
 }
 
+/// Format a brief taskbar toast for manual update-check phase transitions (when Settings is closed).
+fn toast_for_update_phase(status: &updater::UpdateStatus) -> Option<String> {
+    match &status.phase {
+        updater::Phase::Idle | updater::Phase::Checking => None,
+        updater::Phase::Downloading { version } => Some(format!("Downloading update v{version}…")),
+        updater::Phase::UpToDate => Some(format!("Up to date (v{})", status.current_version)),
+        updater::Phase::Failed { message } => Some(format!("Update check failed: {message}")),
+        updater::Phase::Ready { version, .. } => status
+            .last_check
+            .as_ref()
+            .is_some_and(|c| c.trigger == updater::Trigger::Manual)
+            .then(|| format!("Update v{version} ready — installing…")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use usagedeck_core::updater::status::LastCheck;
 
     #[test]
     fn detects_update_from_flag_version_change_or_legacy_settings() {
@@ -219,5 +258,80 @@ mod tests {
         assert!(!detect_just_updated(Some(&tmp), "2.5.0", false));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn update_phase_toasts_cover_manual_results_and_stay_quiet_for_idle_and_background() {
+        let make =
+            |phase: updater::Phase, trigger: Option<updater::Trigger>| updater::UpdateStatus {
+                phase,
+                last_checked: Some(1_000),
+                current_version: "2.16.12".into(),
+                last_check: trigger.map(|t| LastCheck {
+                    trigger: t,
+                    result: "ok".into(),
+                    latest_version: Some("2.16.12".into()),
+                }),
+            };
+
+        assert_eq!(
+            toast_for_update_phase(&make(
+                updater::Phase::Idle,
+                Some(updater::Trigger::Background)
+            )),
+            None
+        );
+        assert_eq!(
+            toast_for_update_phase(&make(
+                updater::Phase::Checking,
+                Some(updater::Trigger::Manual)
+            )),
+            None
+        );
+        assert_eq!(
+            toast_for_update_phase(&make(
+                updater::Phase::Downloading {
+                    version: "2.16.13".into(),
+                },
+                None,
+            )),
+            Some("Downloading update v2.16.13…".into())
+        );
+        assert_eq!(
+            toast_for_update_phase(&make(
+                updater::Phase::UpToDate,
+                Some(updater::Trigger::Manual)
+            )),
+            Some("Up to date (v2.16.12)".into())
+        );
+        assert_eq!(
+            toast_for_update_phase(&make(
+                updater::Phase::Failed {
+                    message: "offline".into(),
+                },
+                Some(updater::Trigger::Manual),
+            )),
+            Some("Update check failed: offline".into())
+        );
+        assert_eq!(
+            toast_for_update_phase(&make(
+                updater::Phase::Ready {
+                    version: "2.16.13".into(),
+                    installer: PathBuf::from("setup.exe"),
+                },
+                Some(updater::Trigger::Background),
+            )),
+            None
+        );
+        assert_eq!(
+            toast_for_update_phase(&make(
+                updater::Phase::Ready {
+                    version: "2.16.13".into(),
+                    installer: PathBuf::from("setup.exe"),
+                },
+                Some(updater::Trigger::Manual),
+            )),
+            Some("Update v2.16.13 ready — installing…".into())
+        );
     }
 }

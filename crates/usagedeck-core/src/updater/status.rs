@@ -7,6 +7,25 @@
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+static LAST_DIAG_REPORT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// Save the latest formatted updater diagnostics block so Copy Diagnostics can include it.
+pub fn save_diag_report(report: String) {
+    let lock = LAST_DIAG_REPORT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(report);
+    }
+}
+
+/// Read the latest formatted updater diagnostics block, if the updater has started.
+pub fn last_diag_report() -> Option<String> {
+    LAST_DIAG_REPORT
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
