@@ -1308,15 +1308,26 @@ fn execute_action(hwnd: HWND, action: Action) {
             state.rebuild_layout();
             state.invalidate();
         }
-        Action::UnhideSnoozed(key) => {
+        Action::ShowAccountOnWidget {
+            provider,
+            account_id,
+        } => {
+            let disabled_key = disabled_account_key(provider, &account_id);
+            let scoped_key = format!("{}:{}", provider.key_prefix(), account_id.trim());
             if state
                 .save_settings(|mut s| {
-                    s.snoozed_until.remove(&key);
+                    s.disabled_accounts.retain(|e| {
+                        !e.eq_ignore_ascii_case(&disabled_key)
+                            && !e.eq_ignore_ascii_case(&scoped_key)
+                    });
+                    s.snoozed_until
+                        .retain(|k, _| !k.eq_ignore_ascii_case(&scoped_key));
                     s
                 })
                 .is_ok()
             {
-                state.show_toast("Card is back on the widget");
+                state.update_account_row_hidden(provider, &account_id, false);
+                state.show_toast("Account shown on widget");
                 deferred = DeferredAction::NotifyChanged(state.on_changed.clone());
             }
         }
@@ -1674,15 +1685,20 @@ fn run_account_context_menu(
     match cmd {
         MENU_TOGGLE_HIDE => {
             let key = disabled_account_key(provider, &account_id);
+            let scoped_key = format!("{}:{}", provider.key_prefix(), account_id.trim());
             let next_hidden = !hidden;
             let mut cb = None;
             try_with_state(|state| {
                 if state
                     .save_settings(|mut s| {
-                        s.disabled_accounts
-                            .retain(|e| !e.eq_ignore_ascii_case(&key));
+                        s.disabled_accounts.retain(|e| {
+                            !e.eq_ignore_ascii_case(&key) && !e.eq_ignore_ascii_case(&scoped_key)
+                        });
                         if next_hidden {
                             s.disabled_accounts.push(key.clone());
+                        } else {
+                            s.snoozed_until
+                                .retain(|k, _| !k.eq_ignore_ascii_case(&scoped_key));
                         }
                         s
                     })

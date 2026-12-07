@@ -1546,6 +1546,21 @@ impl SettingsRenderer {
             )?;
         }
 
+        // Inline "Show" button for hidden or snoozed rows.
+        if let Some((sbtn, ref sact)) = row.show_btn {
+            let show_rect = DipRect::new(sbtn.x, rr.y + (rr.h - sbtn.h) * 0.5, sbtn.w, sbtn.h);
+            let show_hover = hovered == Some(sact);
+            self.draw_button(
+                rt,
+                pal,
+                show_rect,
+                "Show",
+                ButtonStyle::Primary,
+                false,
+                show_hover,
+            )?;
+        }
+
         // "⋯" action button.
         let mbtn = DipRect::new(
             row.menu_btn.x,

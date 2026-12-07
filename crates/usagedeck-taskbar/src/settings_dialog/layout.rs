@@ -105,7 +105,10 @@ pub enum Action {
     MoveProviderDown(WidgetProvider),
     ToggleProviderEnabled(WidgetProvider),
     ToggleSnoozedExpand(WidgetProvider),
-    UnhideSnoozed(String),
+    ShowAccountOnWidget {
+        provider: ProviderKind,
+        account_id: String,
+    },
     ToggleShowProviderNames,
     ToggleSystemMonitor,
     RefreshData,
@@ -206,6 +209,7 @@ pub struct AccountRowRender {
     pub cells: Vec<TableCellRender>,
     pub note: Option<(f32, f32, String)>,
     pub extra: Option<(f32, f32, String, bool)>,
+    pub show_btn: Option<(DipRect, Action)>,
     pub menu_btn: DipRect,
     pub menu_action: Action,
 }
@@ -389,15 +393,71 @@ pub fn provider_bars(
     }
 }
 
-struct SnoozedEntry {
-    key: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HiddenWidgetEntry {
     provider: WidgetProvider,
+    account_id: String,
     name: String,
-    until: u64,
+    detail: String,
+    sort_key: u64,
 }
 
-fn snoozed_entries(settings: &Settings, now_ms: u64) -> Vec<SnoozedEntry> {
+fn parse_provider_prefix(prefix: &str) -> Option<WidgetProvider> {
+    match prefix.to_ascii_lowercase().as_str() {
+        "opencode" => Some(WidgetProvider::Opencode),
+        "cursor" => Some(WidgetProvider::Cursor),
+        "grok" => Some(WidgetProvider::Grok),
+        "codex" => Some(WidgetProvider::Codex),
+        "claude" => Some(WidgetProvider::Claude),
+        "antigravity" => Some(WidgetProvider::Antigravity),
+        _ => None,
+    }
+}
+
+fn format_hidden_entry_name(
+    settings: &Settings,
+    provider: WidgetProvider,
+    full_key: &str,
+    id: &str,
+) -> String {
+    let kind = ProviderKind::from_widget_provider(provider);
+    if let Some(nick) = settings
+        .display_names
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(full_key) || k.eq_ignore_ascii_case(id))
+        .and_then(|(_, v)| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return nick.to_string();
+    }
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(kind.key_prefix()) {
+        kind.display_name().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn active_snooze_until_for(
+    settings: &Settings,
+    kind: ProviderKind,
+    account_id: &str,
+    now_ms: u64,
+) -> Option<u64> {
+    let key = format!("{}:{}", kind.key_prefix(), account_id.trim());
+    settings
+        .snoozed_until
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+        .and_then(|(_, &until)| (until > now_ms).then_some(until))
+}
+
+fn hidden_widget_entries(settings: &Settings, now_ms: u64) -> Vec<HiddenWidgetEntry> {
     let mut out = Vec::new();
+    let mut seen: Vec<(WidgetProvider, String)> = Vec::new();
+
+    // 1. Active snoozed-until-reset cards.
     for (key, &until) in &settings.snoozed_until {
         if until <= now_ms {
             continue;
@@ -405,31 +465,63 @@ fn snoozed_entries(settings: &Settings, now_ms: u64) -> Vec<SnoozedEntry> {
         let Some((prefix, id)) = key.split_once(':') else {
             continue;
         };
-        let provider = match prefix {
-            "opencode" => WidgetProvider::Opencode,
-            "cursor" => WidgetProvider::Cursor,
-            "grok" => WidgetProvider::Grok,
-            "codex" => WidgetProvider::Codex,
-            "claude" => WidgetProvider::Claude,
-            "antigravity" => WidgetProvider::Antigravity,
-            _ => continue,
+        let Some(provider) = parse_provider_prefix(prefix) else {
+            continue;
         };
-        let name = settings
-            .display_names
-            .get(key)
-            .or_else(|| settings.display_names.get(id))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(id)
-            .to_string();
-        out.push(SnoozedEntry {
-            key: key.clone(),
+        let norm_id = id.trim().to_ascii_lowercase();
+        if norm_id.is_empty() || seen.iter().any(|(p, s)| *p == provider && *s == norm_id) {
+            continue;
+        }
+        seen.push((provider, norm_id));
+        let name = format_hidden_entry_name(settings, provider, key, id);
+        let detail = format!(
+            "back in {}",
+            format_snooze_duration(until.saturating_sub(now_ms))
+        );
+        out.push(HiddenWidgetEntry {
             provider,
+            account_id: id.trim().to_string(),
             name,
-            until,
+            detail,
+            sort_key: until,
         });
     }
-    out.sort_by_key(|e| e.until);
+
+    // 2. Accounts manually hidden from the widget (`disabled_accounts`).
+    for raw in &settings.disabled_accounts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (provider, id, full_key) = if let Some((prefix, id)) = trimmed.split_once(':') {
+            let Some(p) = parse_provider_prefix(prefix) else {
+                continue;
+            };
+            (p, id.trim(), trimmed.to_string())
+        } else {
+            // OpenCode stores bare lowercased emails in `disabled_accounts`.
+            (
+                WidgetProvider::Opencode,
+                trimmed,
+                format!("opencode:{trimmed}"),
+            )
+        };
+        let norm_id = id.to_ascii_lowercase();
+        if norm_id.is_empty() || seen.iter().any(|(p, s)| *p == provider && *s == norm_id) {
+            continue;
+        }
+        seen.push((provider, norm_id));
+        let name = format_hidden_entry_name(settings, provider, &full_key, id);
+        out.push(HiddenWidgetEntry {
+            provider,
+            account_id: id.to_string(),
+            name,
+            detail: "hidden from widget".to_string(),
+            sort_key: u64::MAX,
+        });
+    }
+
+    out.sort_by_key(|e| e.sort_key);
     out
 }
 
@@ -1268,18 +1360,18 @@ fn build_widget_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
     );
     b.add_section_heading("Providers", 0.0);
 
-    let snoozed = snoozed_entries(input.settings, input.now_ms);
+    let hidden_entries = hidden_widget_entries(input.settings, input.now_ms);
     let order = &input.settings.provider_order;
 
     for (idx, &wp) in order.iter().enumerate() {
         let kind = ProviderKind::from_widget_provider(wp);
-        let prov_snoozed: Vec<&SnoozedEntry> =
-            snoozed.iter().filter(|e| e.provider == wp).collect();
-        let expanded = input.expanded_snoozed == Some(wp) && !prov_snoozed.is_empty();
+        let prov_hidden: Vec<&HiddenWidgetEntry> =
+            hidden_entries.iter().filter(|e| e.provider == wp).collect();
+        let expanded = input.expanded_snoozed == Some(wp) && !prov_hidden.is_empty();
 
         let base_h = 54.0;
         let sub_h = if expanded {
-            10.0 + prov_snoozed.len() as f32 * 36.0 + 4.0
+            10.0 + prov_hidden.len() as f32 * 36.0 + 4.0
         } else {
             0.0
         };
@@ -1341,9 +1433,9 @@ fn build_widget_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
 
         let mut right_edge = toggle.x - 12.0;
 
-        // Optional "{N} hidden" snoozed pill button.
-        if !prov_snoozed.is_empty() {
-            let pill_label = format!("{} hidden", prov_snoozed.len());
+        // Optional "{N} hidden" pill button (covers both snoozed and manually hidden accounts).
+        if !prov_hidden.is_empty() {
+            let pill_label = format!("{} hidden", prov_hidden.len());
             let pw = estimate_btn_width(&pill_label, ButtonStyle::Pill);
             let prect = DipRect::new(right_edge - pw, b.y + (base_h - 24.0) * 0.5, pw, 24.0);
             b.items.push(ContentItem::Button {
@@ -1375,31 +1467,30 @@ fn build_widget_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
             wrap: false,
         });
 
-        // Inline expanded snoozed rows.
+        // Inline expanded hidden-account rows.
         if expanded {
             b.items.push(ContentItem::Divider {
                 rect: DipRect::new(b.x + 12.0, b.y + base_h, b.w - 24.0, 1.0),
             });
             let mut sy = b.y + base_h + 8.0;
-            for entry in prov_snoozed {
-                let unhide_w = estimate_btn_width("Unhide", ButtonStyle::Secondary);
+            for entry in prov_hidden {
+                let unhide_w = estimate_btn_width("Show", ButtonStyle::Primary);
                 let unhide_rect =
                     DipRect::new(b.x + b.w - 16.0 - unhide_w, sy + 2.0, unhide_w, 28.0);
-                let act = Action::UnhideSnoozed(entry.key.clone());
+                let act = Action::ShowAccountOnWidget {
+                    provider: kind,
+                    account_id: entry.account_id.clone(),
+                };
                 b.items.push(ContentItem::Button {
                     rect: unhide_rect,
-                    label: "Unhide".to_string(),
-                    style: ButtonStyle::Secondary,
+                    label: "Show".to_string(),
+                    style: ButtonStyle::Primary,
                     disabled: false,
                     action: act.clone(),
                 });
                 b.add_hit(unhide_rect, act, true);
 
-                let rem_text = format!(
-                    "back in {}",
-                    format_snooze_duration(entry.until.saturating_sub(input.now_ms))
-                );
-                let rem_x = unhide_rect.x - 140.0;
+                let rem_x = unhide_rect.x - 150.0;
                 b.items.push(ContentItem::Text {
                     rect: DipRect::new(
                         b.x + 72.0,
@@ -1418,8 +1509,8 @@ fn build_widget_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
                     wrap: false,
                 });
                 b.items.push(ContentItem::Text {
-                    rect: DipRect::new(rem_x, sy + 6.0, 130.0, 20.0),
-                    text: rem_text,
+                    rect: DipRect::new(rem_x, sy + 6.0, 140.0, 20.0),
+                    text: entry.detail.clone(),
                     size: 12.0,
                     semi_bold: false,
                     muted: true,
@@ -1521,7 +1612,7 @@ fn build_provider_page(b: &mut ContentBuilder, kind: ProviderKind, input: &Layou
                 );
             }
         }
-        Some(list) => build_account_table(b, kind, list, input.settings),
+        Some(list) => build_account_table(b, kind, list, input.settings, input.now_ms),
     }
 
     if kind == ProviderKind::Antigravity {
@@ -1685,7 +1776,13 @@ fn build_opencode_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
             "Add an OpenCode Go API key to track its usage.",
             Some(("Add account", Action::AddOpenCodeAccount)),
         ),
-        Some(list) => build_account_table(b, ProviderKind::OpenCode, list, input.settings),
+        Some(list) => build_account_table(
+            b,
+            ProviderKind::OpenCode,
+            list,
+            input.settings,
+            input.now_ms,
+        ),
     }
 
     b.add_bars_section(WidgetProvider::Opencode, input.settings, None);
@@ -1845,6 +1942,7 @@ fn build_account_table(
     kind: ProviderKind,
     rows: &[SettingsAccountRow],
     settings: &Settings,
+    now_ms: u64,
 ) {
     let col_defs = table_bar_columns(kind, rows, settings);
     let extra_hdr = extra_column_header(kind);
@@ -1855,15 +1953,28 @@ fn build_account_table(
     let card_rect = DipRect::new(b.x, b.y, b.w, total_h);
     let header_rect = DipRect::new(b.x, b.y, b.w, header_h);
 
-    // Proportional column widths matching `minmax(0,1.6fr) repeat(N, minmax(0,1fr)) [minmax(0,1.4fr)] 28px`.
+    // Reserve inline "Show" button space when any row is hidden or snoozed so unhiding is 1-click.
+    let row_snoozes: Vec<Option<u64>> = rows
+        .iter()
+        .map(|row| active_snooze_until_for(settings, kind, &row.id, now_ms))
+        .collect();
+    let any_hidden = rows
+        .iter()
+        .zip(row_snoozes.iter())
+        .any(|(row, snooze)| row.hidden || snooze.is_some());
+
+    // Proportional column widths matching `minmax(0,1.6fr) repeat(N, minmax(0,1fr)) [minmax(0,1.4fr)] [Show] 28px`.
     let pad_l = 16.0;
     let pad_r = 12.0;
     let gap = 14.0;
     let menu_w = 28.0;
+    let show_btn_w = if any_hidden { 56.0 } else { 0.0 };
+    let show_btn_gap = if any_hidden { 8.0 } else { 0.0 };
+    let right_controls_w = menu_w + show_btn_w + show_btn_gap;
     let num_cols = col_defs.len();
     let has_extra = extra_hdr.is_some();
     let total_gaps = gap * (num_cols + usize::from(has_extra) + 1) as f32;
-    let flex_w = (b.w - pad_l - pad_r - menu_w - total_gaps).max(160.0);
+    let flex_w = (b.w - pad_l - pad_r - right_controls_w - total_gaps).max(160.0);
     let total_units = 1.6 + num_cols as f32 + if has_extra { 1.35 } else { 0.0 };
 
     let account_col_x = b.x + pad_l;
@@ -1896,9 +2007,10 @@ fn build_account_table(
     });
 
     let menu_x = b.x + b.w - pad_r - menu_w;
+    let show_x = menu_x - show_btn_gap - show_btn_w;
     let mut built_rows = Vec::with_capacity(rows.len());
 
-    for (idx, row) in rows.iter().enumerate() {
+    for (idx, (row, snooze_until)) in rows.iter().zip(row_snoozes.iter()).enumerate() {
         let ry = b.y + header_h + idx as f32 * row_h;
         let rrect = DipRect::new(b.x, ry, b.w, row_h);
         let shown_name = row
@@ -1908,16 +2020,26 @@ fn build_account_table(
             .unwrap_or(&row.label)
             .to_string();
 
-        let dimmed_row = row.hidden || row.lapsed || row.stale || row.unsubscribed;
+        let is_hidden_or_snoozed = row.hidden || snooze_until.is_some();
+        let dimmed_row = is_hidden_or_snoozed || row.lapsed || row.stale || row.unsubscribed;
         let menu_action = Action::OpenAccountMenu {
             provider: kind,
             account_id: row.id.clone(),
             label: row.label.clone(),
             nickname: row.nickname.clone(),
-            hidden: row.hidden,
+            hidden: is_hidden_or_snoozed,
             unsubscribed: row.unsubscribed,
             subscription_ends_at: row.subscription_ends_at.clone(),
         };
+        let show_btn = is_hidden_or_snoozed.then(|| {
+            let srect = DipRect::new(show_x, ry + (row_h - 26.0) * 0.5, show_btn_w, 26.0);
+            let sact = Action::ShowAccountOnWidget {
+                provider: kind,
+                account_id: row.id.clone(),
+            };
+            b.add_hit(srect, sact.clone(), true);
+            (srect, sact)
+        });
         let menu_btn = DipRect::new(menu_x, ry + (row_h - 28.0) * 0.5, menu_w, 28.0);
         b.add_hit(menu_btn, menu_action.clone(), true);
         b.row_context_hits.push(HitRegion {
@@ -1990,12 +2112,27 @@ fn build_account_table(
             .subscription_ends_label
             .as_ref()
             .filter(|s| !s.is_empty())
-            .map(|txt| (txt.clone(), row.subscription_ends_soon));
+            .map(|txt| (txt.clone(), row.subscription_ends_soon))
+            .or_else(|| {
+                if !row.hidden {
+                    snooze_until.map(|until| {
+                        (
+                            format!(
+                                "Hidden until reset ({})",
+                                format_snooze_duration(until.saturating_sub(now_ms))
+                            ),
+                            false,
+                        )
+                    })
+                } else {
+                    None
+                }
+            });
 
         built_rows.push(AccountRowRender {
             rect: rrect,
             active: row.active,
-            hidden: row.hidden,
+            hidden: is_hidden_or_snoozed,
             unsubscribed: row.unsubscribed,
             name: shown_name,
             sub_label,
@@ -2004,6 +2141,7 @@ fn build_account_table(
             cells,
             note,
             extra,
+            show_btn,
             menu_btn,
             menu_action,
         });
@@ -2463,4 +2601,125 @@ fn build_claude_pace_section(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
         wrap: true,
     });
     b.y += 32.0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_row(id: &str, hidden: bool) -> SettingsAccountRow {
+        SettingsAccountRow {
+            provider: ProviderKind::Antigravity,
+            id: id.to_string(),
+            label: "Antigravity".to_string(),
+            nickname: None,
+            active: true,
+            hidden,
+            lapsed: false,
+            auth_expired: false,
+            stale: false,
+            plan: None,
+            warning: None,
+            bars: Vec::new(),
+            extra_text: None,
+            note: None,
+            cached_at: None,
+            unsubscribed: false,
+            subscription_ends_at: None,
+            subscription_ends_label: None,
+            subscription_ends_soon: false,
+        }
+    }
+
+    #[test]
+    fn hidden_widget_entries_include_snoozed_and_disabled_accounts_without_duplicates() {
+        let now = 1_700_000_000_000u64;
+        let mut settings = Settings::default();
+        settings
+            .snoozed_until
+            .insert("codex:work@example.com".into(), now + 90 * 60 * 1000);
+        // Expired snooze must be ignored.
+        settings
+            .snoozed_until
+            .insert("claude:expired@example.com".into(), now - 1000);
+        // Permanently hidden Antigravity + OpenCode (bare email) + duplicate of snoozed Codex.
+        settings.disabled_accounts = vec![
+            "antigravity:antigravity".into(),
+            "user@opencode.ai".into(),
+            "codex:work@example.com".into(),
+        ];
+
+        let entries = hidden_widget_entries(&settings, now);
+        assert_eq!(entries.len(), 3);
+
+        assert_eq!(entries[0].provider, WidgetProvider::Codex);
+        assert_eq!(entries[0].account_id, "work@example.com");
+        assert!(entries[0].detail.starts_with("back in "));
+
+        let agy = entries
+            .iter()
+            .find(|e| e.provider == WidgetProvider::Antigravity)
+            .unwrap();
+        assert_eq!(agy.name, "Antigravity");
+        assert_eq!(agy.account_id, "antigravity");
+        assert_eq!(agy.detail, "hidden from widget");
+
+        let oc = entries
+            .iter()
+            .find(|e| e.provider == WidgetProvider::Opencode)
+            .unwrap();
+        assert_eq!(oc.account_id, "user@opencode.ai");
+        assert_eq!(oc.detail, "hidden from widget");
+    }
+
+    #[test]
+    fn account_table_emits_inline_show_button_for_hidden_or_snoozed_rows() {
+        let now = 1_700_000_000_000u64;
+        let mut settings = Settings::default();
+        settings
+            .snoozed_until
+            .insert("antigravity:snoozed-id".into(), now + 2 * 60 * 60 * 1000);
+
+        let rows = vec![
+            sample_row("visible-id", false),
+            sample_row("disabled-id", true),
+            sample_row("snoozed-id", false),
+        ];
+        let mut b = ContentBuilder::new(260.0, 640.0);
+        build_account_table(&mut b, ProviderKind::Antigravity, &rows, &settings, now);
+
+        let table_rows = b
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ContentItem::AccountTable { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .expect("account table emitted");
+
+        assert!(table_rows[0].show_btn.is_none());
+        assert!(!table_rows[0].hidden);
+
+        assert_eq!(
+            table_rows[1].show_btn.as_ref().map(|(_, a)| a),
+            Some(&Action::ShowAccountOnWidget {
+                provider: ProviderKind::Antigravity,
+                account_id: "disabled-id".into(),
+            })
+        );
+        assert!(table_rows[1].hidden);
+
+        assert_eq!(
+            table_rows[2].show_btn.as_ref().map(|(_, a)| a),
+            Some(&Action::ShowAccountOnWidget {
+                provider: ProviderKind::Antigravity,
+                account_id: "snoozed-id".into(),
+            })
+        );
+        assert!(table_rows[2].hidden);
+        assert!(table_rows[2]
+            .sub_label
+            .as_ref()
+            .is_some_and(|(txt, _)| txt.starts_with("Hidden until reset (")));
+    }
 }
