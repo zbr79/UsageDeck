@@ -23,9 +23,11 @@ pub(crate) mod theme;
 
 use crate::autostart;
 use crate::clipboard;
+use crate::safety;
 use layout::{
-    build_layout, provider_bars, Action, LayoutInput, PageId, SettingsLayout, DEFAULT_WIN_H_DIP,
-    DEFAULT_WIN_W_DIP, MIN_WIN_H_DIP, MIN_WIN_W_DIP,
+    backup_menu_line, backup_time, build_layout, provider_bars, restore_choices, Action, BackupRun,
+    LayoutInput, PageId, SettingsLayout, DEFAULT_WIN_H_DIP, DEFAULT_WIN_W_DIP, INSTALLING_TEXT,
+    MIN_WIN_H_DIP, MIN_WIN_W_DIP,
 };
 use render::SettingsRenderer;
 use std::cell::RefCell;
@@ -33,6 +35,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use theme::{apply_titlebar_theme, resolve_is_dark, SettingsPalette, SpendRange};
+use usagedeck_core::backup::{self, default_backup_root, Backup, BackupError};
 use usagedeck_core::providers::{SeenAccounts, UsageCache};
 use usagedeck_core::store::{
     normalize_ymd_date, read_json, write_json_atomic, Account, CredentialVault, Settings, Store,
@@ -62,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, GetClientRect, GetCursorPos,
     GetWindowPlacement, IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
     RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, HICON, IDC_ARROW, IDC_HAND, IDI_APPLICATION,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, HICON, HMENU, IDC_ARROW, IDC_HAND, IDI_APPLICATION,
     LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
     WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DPICHANGED,
@@ -77,6 +80,7 @@ const WM_SETFOCUS: u32 = 0x0007;
 const WM_APP_UPDATE_STATUS: u32 = WM_APP + 20;
 const WM_APP_SETTINGS_DATA: u32 = WM_APP + 21;
 const WM_APP_UPDATE_READY: u32 = WM_APP + 22;
+const WM_APP_BACKUP_DONE: u32 = WM_APP + 23;
 
 const TIMER_TOAST_ID: usize = 301;
 const TIMER_TOAST_MS: u32 = 2500;
@@ -91,6 +95,8 @@ const MENU_REFRESH: usize = 4005;
 const MENU_REMOVE: usize = 4006;
 const MENU_TOGGLE_UNSUBSCRIBED: usize = 4007;
 const MENU_SET_SUB_END: usize = 4008;
+/// First of the Restore menu's entries, one id per backup.
+const MENU_RESTORE_FIRST: usize = 4100;
 
 const MAX_KEY_LENGTH: usize = 512;
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/zbr79/UsageDeck/releases/latest";
@@ -104,14 +110,22 @@ static CLASS_REGISTERED: Once = Once::new();
 static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 static POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static BACKUP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 static PENDING_UPDATE_TEXT: Mutex<Option<(String, bool)>> = Mutex::new(None);
 static PENDING_UPDATE_READY: Mutex<Option<Option<String>>> = Mutex::new(None);
 static LATEST_UPDATE_READY: Mutex<Option<String>> = Mutex::new(None);
 static LATEST_UPDATE_STATUS: Mutex<Option<String>> = Mutex::new(None);
+static PENDING_BACKUP: Mutex<Option<FinishedBackup>> = Mutex::new(None);
 static PENDING_SETTINGS_DATA: Mutex<Option<SettingsSnapshot>> = Mutex::new(None);
 static LAST_SETTINGS_SNAPSHOT: Mutex<Option<SettingsSnapshot>> = Mutex::new(None);
 static SHARED_SETTINGS_CORE: OnceLock<Option<Arc<Core>>> = OnceLock::new();
+
+/// What a finished "Back up now" leaves for the Settings window.
+struct FinishedBackup {
+    run: BackupRun,
+    backups: Vec<Backup>,
+}
 
 struct SettingsState {
     hwnd: HWND,
@@ -137,6 +151,9 @@ struct SettingsState {
     update_status_text: String,
     update_checking: bool,
     update_ready_version: Option<String>,
+    /// Newest first. Read when the window opens and after a backup, never while painting.
+    backups: Vec<Backup>,
+    backup_run: BackupRun,
     toast: Option<String>,
     layout: SettingsLayout,
     on_changed: Arc<dyn Fn() + Send + Sync>,
@@ -429,6 +446,12 @@ fn open_settings_dialog_on_target_page(
             snap
         })
         .or_else(|| default_data_dir().map(|dir| cached_settings_snapshot(&dir, settings.clone())));
+    let backups = read_backups();
+    let backup_run = if BACKUP_IN_FLIGHT.load(Ordering::Acquire) {
+        BackupRun::Running
+    } else {
+        BackupRun::Idle
+    };
     let initial_layout = build_layout(&LayoutInput {
         client_w: client_w_dip,
         client_h: client_h_dip,
@@ -440,6 +463,9 @@ fn open_settings_dialog_on_target_page(
         update_status_text: &update_status_text,
         update_checking: false,
         update_ready_version: update_ready_version.as_deref(),
+        update_hold: safety::update_hold().as_ref(),
+        last_backup: backups.first(),
+        backup_run: &backup_run,
         expanded_snoozed: None,
         spend_range: SpendRange::Hours24,
         scroll_y: 0.0,
@@ -471,6 +497,8 @@ fn open_settings_dialog_on_target_page(
         update_status_text,
         update_checking: false,
         update_ready_version,
+        backups,
+        backup_run,
         toast: None,
         layout: initial_layout,
         on_changed,
@@ -497,6 +525,9 @@ fn open_settings_dialog_on_target_page(
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
+
+    // A backup may have finished while no window was open to hear about it.
+    post_backup_done();
 
     // Kick off non-blocking background snapshot poll immediately.
     spawn_settings_poll();
@@ -761,6 +792,69 @@ fn spawn_settings_poll() {
         });
 }
 
+fn read_backups() -> Vec<Backup> {
+    default_backup_root()
+        .map(|root| backup::list(&root))
+        .unwrap_or_default()
+}
+
+/// "Back up now" on a worker thread. The result goes to the Settings window that is open when it
+/// finishes, or to the next one when none is.
+fn spawn_backup() {
+    if BACKUP_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("usagedeck-backup".into())
+        .spawn(|| {
+            // Caught, because a dead worker would leave the card on "Backing up…" for good.
+            let run = match std::panic::catch_unwind(safety::back_up_now) {
+                Ok(Ok(_)) => BackupRun::Done {
+                    at_ms: now_ms_u64(),
+                },
+                Ok(Err(e)) => BackupRun::Failed(backup_error_text(&e)),
+                Err(_) => BackupRun::Failed("unexpected error".to_string()),
+            };
+            finish_backup(run);
+        });
+    if let Err(e) = spawned {
+        finish_backup(BackupRun::Failed(e.to_string()));
+    }
+}
+
+fn finish_backup(run: BackupRun) {
+    let backups = read_backups();
+    if let Ok(mut slot) = PENDING_BACKUP.lock() {
+        *slot = Some(FinishedBackup { run, backups });
+    }
+    BACKUP_IN_FLIGHT.store(false, Ordering::Release);
+    post_backup_done();
+}
+
+fn post_backup_done() {
+    let raw = SETTINGS_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        // SAFETY: `PostMessageW` is thread-safe for custom `WM_APP` notifications.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_BACKUP_DONE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Reason shown after "Backup failed:".
+fn backup_error_text(error: &BackupError) -> String {
+    match error {
+        // "Access is denied. (os error 5)": the number helps nobody here.
+        BackupError::Io(e) => {
+            let text = e.to_string();
+            text.split(" (os error").next().unwrap_or(&text).to_string()
+        }
+        BackupError::Damaged(what) => format!("the copy could not be verified ({what})"),
+        other => other.to_string(),
+    }
+}
+
 fn run_builtin_update_check() {
     let _ = std::thread::Builder::new()
         .name("usagedeck-update-check".into())
@@ -865,6 +959,9 @@ impl SettingsState {
             update_status_text: &self.update_status_text,
             update_checking: self.update_checking,
             update_ready_version: self.update_ready_version.as_deref(),
+            update_hold: safety::update_hold().as_ref(),
+            last_backup: self.backups.first(),
+            backup_run: &self.backup_run,
             expanded_snoozed: self.expanded_snoozed,
             spend_range: self.spend_range,
             scroll_y: self.scroll_y,
@@ -1008,6 +1105,8 @@ enum DeferredAction {
     RunCustomUpdate(Arc<dyn Fn(HWND) + Send + Sync>),
     RunBuiltinUpdate,
     PollSnapshot,
+    SetAutomaticUpdates(bool),
+    OpenRestoreMenu(Vec<Backup>),
     OpenAccountMenu {
         provider: ProviderKind,
         account_id: String,
@@ -1047,7 +1146,7 @@ fn execute_action(hwnd: HWND, action: Action) {
         Action::CheckUpdates => {
             if let Some(cb) = state.on_check_updates.clone() {
                 state.update_status_text = if state.update_ready_version.is_some() {
-                    "Installing update…".to_string()
+                    INSTALLING_TEXT.to_string()
                 } else {
                     "Checking for updates…".to_string()
                 };
@@ -1062,6 +1161,21 @@ fn execute_action(hwnd: HWND, action: Action) {
                 state.invalidate();
                 deferred = DeferredAction::RunBuiltinUpdate;
             }
+        }
+        Action::ToggleAutomaticUpdates => {
+            deferred = DeferredAction::SetAutomaticUpdates(safety::update_hold().is_some());
+        }
+        Action::BackUpNow => {
+            state.backup_run = BackupRun::Running;
+            state.rebuild_layout();
+            state.invalidate();
+            spawn_backup();
+        }
+        Action::RestoreBackup => {
+            deferred = DeferredAction::OpenRestoreMenu(restore_choices(&state.backups));
+        }
+        Action::OpenBackupFolder => {
+            open_folder(default_backup_root());
         }
         Action::OpenAccountFolder => {
             open_folder(default_data_dir());
@@ -1548,6 +1662,8 @@ fn execute_action(hwnd: HWND, action: Action) {
         DeferredAction::RunCustomUpdate(cb) => cb(hwnd),
         DeferredAction::RunBuiltinUpdate => run_builtin_update_check(),
         DeferredAction::PollSnapshot => spawn_settings_poll(),
+        DeferredAction::SetAutomaticUpdates(on) => set_automatic_updates(on),
+        DeferredAction::OpenRestoreMenu(backups) => run_restore_menu(hwnd, &backups),
         DeferredAction::QuitApp => {
             close_settings_window(hwnd);
             crate::window::post_quit_app();
@@ -1604,6 +1720,75 @@ fn execute_action(hwnd: HWND, action: Action) {
             );
         }
     }
+}
+
+fn set_automatic_updates(on: bool) {
+    let saved = safety::set_automatic_updates(on);
+    if let Err(e) = &saved {
+        log::warn!("could not save the automatic updates switch: {e}");
+    }
+    try_with_state(|state| {
+        state.show_toast(match (&saved, on) {
+            (Err(_), _) => "Couldn't save setting",
+            (Ok(()), true) => "Updates install automatically",
+            (Ok(()), false) => "Automatic updates off",
+        });
+    });
+}
+
+/// Pick a backup, confirm, restart into it. Runs its own message loops, so call it outside any
+/// `SETTINGS_STATE` borrow.
+fn run_restore_menu(hwnd: HWND, backups: &[Backup]) {
+    // SAFETY: the menu is ours, and every label outlives its `AppendMenuW` call.
+    let picked = unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        for (i, backup) in backups.iter().enumerate() {
+            let label = wide(&backup_menu_line(backup));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_RESTORE_FIRST + i,
+                PCWSTR(label.as_ptr()),
+            );
+        }
+        pick_from_menu(hwnd, menu)
+    };
+    let Some(backup) = picked
+        .checked_sub(MENU_RESTORE_FIRST)
+        .and_then(|i| backups.get(i))
+    else {
+        return;
+    };
+    if modals::confirm_restore(hwnd, &backup_time(backup.created), backup.keys_unreadable) {
+        if let Err(reason) = safety::restore_and_restart(&backup.id) {
+            modals::show_restore_failed(hwnd, &reason);
+        }
+    }
+}
+
+/// Show `menu` at the cursor, destroy it, and return the id the user picked (0 for none).
+///
+/// # Safety
+/// `menu` must be a valid popup menu the caller owns. Runs a message loop, so no
+/// `SETTINGS_STATE` borrow may be active.
+unsafe fn pick_from_menu(hwnd: HWND, menu: HMENU) -> usize {
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let picked = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        Some(0),
+        hwnd,
+        None,
+    )
+    .0 as usize;
+    let _ = DestroyMenu(menu);
+    picked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1664,22 +1849,7 @@ fn run_account_context_menu(
         let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, w!("Refresh now"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_REMOVE, w!("Remove account…"));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let picked = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize;
-        let _ = DestroyMenu(menu);
-        picked
+        pick_from_menu(hwnd, menu)
     };
 
     match cmd {
@@ -2462,6 +2632,18 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_BACKUP_DONE => {
+            let finished = PENDING_BACKUP.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(finished) = finished {
+                try_with_state(|state| {
+                    state.backups = finished.backups;
+                    state.backup_run = finished.run;
+                    state.rebuild_layout();
+                    state.invalidate();
+                });
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             close_settings_window(hwnd);
             LRESULT(0)
@@ -2550,6 +2732,17 @@ mod tests {
         assert_eq!(
             clamp_rect_to_work_area(-100, -50, 960, 680, 640, 480, wa),
             (0, 0, 960, 680)
+        );
+    }
+
+    #[test]
+    fn backup_errors_read_as_plain_reasons() {
+        let denied = std::io::Error::from_raw_os_error(5);
+        let text = backup_error_text(&BackupError::Io(denied));
+        assert!(!text.is_empty() && !text.contains("os error"), "{text}");
+        assert_eq!(
+            backup_error_text(&BackupError::Damaged("settings.json".into())),
+            "the copy could not be verified (settings.json)"
         );
     }
 }
