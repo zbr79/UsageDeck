@@ -22,7 +22,8 @@ use crate::layout::{
 };
 use crate::poller::{PollerCmd, SharedSnapshot, WM_APP_SNAPSHOT};
 use crate::render::{
-    apply_collapse_to_layout, compute_update_flash_frame, set_strip_alpha, Renderer,
+    apply_collapse_to_layout, compute_update_flash_frame, set_strip_alpha, strip_clock_ms,
+    Renderer, StripFrame, StripView,
 };
 use crate::settings_dialog;
 use crate::taskbar::{query_taskbar, StableStripAnchor, TaskbarMetrics, TaskbarTheme};
@@ -77,6 +78,8 @@ pub const WM_APP_ENSURE_ZORDER: u32 = WM_APP + 4;
 const WM_APP_QUIT: u32 = WM_APP + 9;
 const TIMER_SYNC_ID: usize = 1;
 const TIMER_SYNC_MS: u32 = 300;
+/// Repaint an unchanged strip this often anyway, in case Windows ever drops its contents.
+const STRIP_REPAINT_AFTER: Duration = Duration::from_secs(60);
 const TIMER_ZORDER_ID: usize = 2;
 const TIMER_ZORDER_MS: u32 = 60;
 const TIMER_HOVER_CLOSE_ID: usize = 3;
@@ -144,6 +147,8 @@ struct AppState {
     strip_anchor: StableStripAnchor,
     strip_layout: Option<StripLayout>,
     strip_pos: (i32, i32, i32, i32),
+    /// What the strip window currently shows and when it was painted; `None` forces a repaint.
+    painted_strip: Option<(StripFrame, Instant)>,
     strip_hovered: bool,
     strip_hovered_pill: Option<usize>,
     strip_hovered_icon_pill: Option<usize>,
@@ -960,6 +965,8 @@ fn ease_in_out_cubic(t: f32) -> f32 {
 /// Begin or advance a smooth 140ms strip fade-out before calling `ShowWindow(SW_HIDE)`.
 fn begin_or_step_strip_hide(state: &mut AppState) -> StripWindowOp {
     clear_hover_card_state(state);
+    // The fade below changes the window's alpha directly, so the next reveal must repaint.
+    state.painted_strip = None;
     if !state.strip_visible {
         state.strip_fade = StripFadeAnim::Idle;
         state.strip_alpha = 255;
@@ -1035,6 +1042,14 @@ fn tick_animations_ui() {
     }
 }
 
+/// [`sync_and_paint_strip_ui`], redrawing the strip even when its content did not change.
+fn repaint_strip_ui() {
+    try_with_state(|s| s.painted_strip = None);
+    sync_and_paint_strip_ui();
+}
+
+/// Bring the strip up to date with the taskbar and the latest snapshot. Runs on every sync tick,
+/// so the strip is only redrawn when it would look different from what is on screen.
 fn sync_and_paint_strip_ui() {
     let op = try_with_state(|state| -> StripWindowOp {
         // Keep auto-updater pause flag synchronized with the native Settings window open state.
@@ -1215,25 +1230,36 @@ fn sync_and_paint_strip_ui() {
         } else {
             None
         };
-        if let Err(e) = state.renderer.render_strip(
-            state.strip_hwnd,
-            x,
-            y,
-            metrics.dpi,
+        let view = StripView {
+            origin: (x, y),
+            dpi: metrics.dpi,
             theme,
-            &snapshot,
-            &layout,
-            state.strip_hovered || state.hover_card_hovered,
-            effective_hovered_pill,
-            state.strip_hovered_icon_pill,
-            effective_hovered_system,
+            snapshot: &snapshot,
+            layout: &layout,
+            hovered: state.strip_hovered || state.hover_card_hovered,
+            hovered_pill: effective_hovered_pill,
+            hovered_icon_pill: state.strip_hovered_icon_pill,
+            hovered_system: effective_hovered_system,
             forced_contrast_backdrop,
             update_flash,
             drag_state,
             strip_alpha,
             collapsing_pill,
-        ) {
-            log::warn!("render_strip failed: {e}");
+            now_ms: strip_clock_ms(&snapshot),
+        };
+        let frame = StripFrame::of(&view);
+        let up_to_date = state
+            .painted_strip
+            .as_ref()
+            .is_some_and(|(painted, at)| *painted == frame && at.elapsed() < STRIP_REPAINT_AFTER);
+        if !up_to_date {
+            state.painted_strip = match state.renderer.render_strip(state.strip_hwnd, &view) {
+                Ok(()) => Some((frame, Instant::now())),
+                Err(e) => {
+                    log::warn!("render_strip failed: {e}");
+                    None
+                }
+            };
         }
         state.strip_layout = Some(layout);
         state.strip_visible = true;
@@ -1459,7 +1485,7 @@ unsafe extern "system" fn strip_wnd_proc(
         if let Some((strip_hwnd, tray_icon)) = try_with_state(|s| (s.strip_hwnd, s.tray_icon)) {
             add_tray_icon(strip_hwnd, tray_icon);
         }
-        sync_and_paint_strip_ui();
+        repaint_strip_ui();
         return LRESULT(0);
     }
 
@@ -1629,7 +1655,7 @@ unsafe extern "system" fn strip_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            sync_and_paint_strip_ui();
+            repaint_strip_ui();
             LRESULT(0)
         }
         WM_APP_TOAST => {
@@ -2888,6 +2914,7 @@ pub fn run_ui(
                 strip_anchor: StableStripAnchor::default(),
                 strip_layout: None,
                 strip_pos: (0, 0, 0, 0),
+                painted_strip: None,
                 strip_hovered: false,
                 strip_hovered_pill: None,
                 strip_hovered_icon_pill: None,
