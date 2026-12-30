@@ -1,0 +1,2 @@
+const {chromium}=require('playwright');(async()=>{const b=await chromium.launch();const p=await b.newPage({viewport:{width:960,height:680},deviceScaleFactor:2});const e=[];p.on('pageerror',x=>e.push(x.message));
+for(const[n,u]of[['dark','?tip'],['light','?light&tip'],['limits','?tab=limits']]){await p.goto('file://'+__dirname+'/usage.html'+u);await p.waitForTimeout(200);await p.screenshot({path:n+'.png',fullPage:true})}console.log(e);await b.close()})()
