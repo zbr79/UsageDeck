@@ -4,6 +4,7 @@
 //! "v10" + 12-byte nonce + AES-256-GCM ciphertext + 16-byte tag.
 //!
 //! DPAPI is called directly (`CryptUnprotectData`), not through PowerShell as the old code did.
+//! The matching `CryptProtectData` seals this app's own saved keys inside a backup.
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -16,7 +17,7 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{LazyLock, Mutex};
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
-    CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
 
 pub type AppKey = [u8; 32];
@@ -71,10 +72,9 @@ pub fn dpapi_unprotect(data: &[u8]) -> Option<Vec<u8>> {
     Some(take_blob(out))
 }
 
-/// DPAPI-encrypt `data` for the current user (tests only; this app never seals secrets).
-#[cfg(test)]
+/// DPAPI-encrypt `data` for the current user without ever raising a Windows UI prompt. Only this
+/// Windows user on this PC can open the result.
 pub fn dpapi_protect(data: &[u8]) -> Option<Vec<u8>> {
-    use windows::Win32::Security::Cryptography::CryptProtectData;
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(data.len()).ok()?,
         pbData: data.as_ptr() as *mut u8,
