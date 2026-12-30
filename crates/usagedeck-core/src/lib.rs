@@ -1,6 +1,7 @@
 //! UsageDeck core library: providers, local storage, Claude Code spend engine,
 //! and the pure-Rust taskbar view model. Zero Tauri or webview dependencies.
 
+pub mod backup;
 pub mod claude_logs;
 pub mod crash;
 pub mod history;

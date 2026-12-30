@@ -14,6 +14,8 @@ mod layout;
 mod logging;
 mod poller;
 mod render;
+#[allow(dead_code)]
+mod safety;
 mod settings_dialog;
 mod taskbar;
 mod tooltip;
