@@ -2259,6 +2259,15 @@ fn mouse_xy_dip(lparam: LPARAM, dpi: u32) -> (f32, f32) {
     (x_px / scale, y_px / scale)
 }
 
+/// Close the Settings window when quitting. Left open, its Direct2D resources are only released
+/// while the process is already shutting down, which can hang it there forever. UI thread only.
+pub fn close_for_quit() {
+    let raw = SETTINGS_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        close_settings_window(HWND(raw as *mut std::ffi::c_void));
+    }
+}
+
 fn close_settings_window(hwnd: HWND) {
     save_window_placement(hwnd);
     // SAFETY: destroys our own Settings window cleanly without quitting the app.

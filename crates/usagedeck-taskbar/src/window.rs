@@ -699,6 +699,7 @@ fn quit_app_ui() {
     if let Some(menu_hwnd) = menu_to_hide {
         ContextMenuWindow::hide_hwnd(menu_hwnd);
     }
+    settings_dialog::close_for_quit();
 
     remove_tray_icon(strip_hwnd);
     // SAFETY: destroys our strip window outside any `STATE` borrow and exits the message loop cleanly.
