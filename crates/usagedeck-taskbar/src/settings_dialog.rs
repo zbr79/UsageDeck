@@ -25,9 +25,9 @@ use crate::autostart;
 use crate::clipboard;
 use crate::safety;
 use layout::{
-    backup_menu_line, backup_time, build_layout, provider_bars, Action, BackupRun, LayoutInput,
-    PageId, SettingsLayout, DEFAULT_WIN_H_DIP, DEFAULT_WIN_W_DIP, INSTALLING_TEXT, MIN_WIN_H_DIP,
-    MIN_WIN_W_DIP,
+    backup_menu_line, backup_time, build_layout, provider_bars, restore_choices, Action, BackupRun,
+    LayoutInput, PageId, SettingsLayout, DEFAULT_WIN_H_DIP, DEFAULT_WIN_W_DIP, INSTALLING_TEXT,
+    MIN_WIN_H_DIP, MIN_WIN_W_DIP,
 };
 use render::SettingsRenderer;
 use std::cell::RefCell;
@@ -97,7 +97,6 @@ const MENU_TOGGLE_UNSUBSCRIBED: usize = 4007;
 const MENU_SET_SUB_END: usize = 4008;
 /// First of the Restore menu's entries, one id per backup.
 const MENU_RESTORE_FIRST: usize = 4100;
-const RESTORE_MENU_MAX: usize = 12;
 
 const MAX_KEY_LENGTH: usize = 512;
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/zbr79/UsageDeck/releases/latest";
@@ -1173,8 +1172,7 @@ fn execute_action(hwnd: HWND, action: Action) {
             spawn_backup();
         }
         Action::RestoreBackup => {
-            let newest = state.backups.iter().take(RESTORE_MENU_MAX).cloned();
-            deferred = DeferredAction::OpenRestoreMenu(newest.collect());
+            deferred = DeferredAction::OpenRestoreMenu(restore_choices(&state.backups));
         }
         Action::OpenBackupFolder => {
             open_folder(default_backup_root());

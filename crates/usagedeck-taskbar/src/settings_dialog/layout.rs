@@ -8,7 +8,9 @@ use crate::settings_dialog::theme::{
     calibration_text, format_share_pct, format_snooze_duration, format_usd, format_usd_rate,
     plan_badge_tone, spend_series, BadgeTone, SpendRange,
 };
+use crate::updater::parse_current_version;
 use chrono::{DateTime, Local};
+use std::collections::HashSet;
 use usagedeck_core::backup::{Backup, Trigger};
 use usagedeck_core::store::{
     AppSkin, PanelTheme, Settings, TaskbarExhaustedStyle, TaskbarMeterStyle, ThemeMode,
@@ -1397,9 +1399,30 @@ pub fn missing_keys_text(n: usize) -> String {
     }
 }
 
+/// Backups the Restore menu always lists.
+const RESTORE_MENU_RECENT: usize = 12;
+
 /// "30 Dec 2026, 14:05"
 pub fn backup_time(at: DateTime<Local>) -> String {
     at.format("%-d %b %Y, %H:%M").to_string()
+}
+
+/// What the Restore menu lists, newest first: the newest [`RESTORE_MENU_RECENT`] backups, plus the
+/// newest older one of each major version, so the way back from a big release stays in reach
+/// however many backups came after it.
+pub fn restore_choices(newest_first: &[Backup]) -> Vec<Backup> {
+    let mut majors = HashSet::new();
+    newest_first
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| {
+            let version = b.data_version.as_deref().and_then(parse_current_version);
+            let newest_of_major =
+                b.trigger != Trigger::BeforeRestore && majors.insert(version.map(|v| v.major));
+            *i < RESTORE_MENU_RECENT || newest_of_major
+        })
+        .map(|(_, b)| b.clone())
+        .collect()
 }
 
 /// One line of the Restore menu: when the backup was made and what for.
@@ -3235,6 +3258,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn restore_menu_keeps_the_way_back_from_a_big_release() {
+        let made = |id: usize, trigger, data| Backup {
+            id: id.to_string(),
+            ..backup(trigger, data, None)
+        };
+        let mut all: Vec<Backup> = (0..20)
+            .map(|i| made(i, Trigger::Manual, Some("3.0.1")))
+            .collect();
+        all.push(made(20, Trigger::BeforeRestore, Some("2.17.0")));
+        all.push(made(21, Trigger::VersionChange, Some("2.17.0")));
+        all.push(made(22, Trigger::VersionChange, Some("2.16.13")));
+        let ids: Vec<String> = restore_choices(&all).into_iter().map(|b| b.id).collect();
+        let mut expected: Vec<String> = (0..12).map(|i| i.to_string()).collect();
+        expected.push("21".into());
+        assert_eq!(ids, expected);
+        assert_eq!(restore_choices(&all[..3]).len(), 3);
     }
 
     #[test]
