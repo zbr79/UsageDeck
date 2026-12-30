@@ -13,6 +13,9 @@ pub const PRODUCT_NAME: &str = "UsageDeck";
 pub const MAIN_BINARY_NAME: &str = "usagedeck.exe";
 pub const UNINSTALLER_NAME: &str = "UsageDeck-Uninstall.exe";
 pub const APP_DATA_FOLDER: &str = "com.usagedeck.app";
+/// Backups of the app's data, in `%LOCALAPPDATA%`. Uninstalling never touches this folder. Same name
+/// as `usagedeck_core::backup::BACKUP_FOLDER` (the installer does not link the core crate).
+pub const BACKUP_FOLDER: &str = "UsageDeck Backups";
 pub const KEYRING_SERVICE: &str = "UsageDeck";
 
 /// Policy for managing the Desktop `.lnk` shortcut during installation.
@@ -394,6 +397,31 @@ pub fn quiet_uninstall_command(install_dir: &Path) -> String {
     )
 }
 
+/// Every folder "Delete settings, logs & saved API keys" (`/DELETE-DATA`) removes, and nothing else:
+/// `com.usagedeck.app` in `%APPDATA%` (settings) and in `%LOCALAPPDATA%` (logs, temp copies).
+///
+/// [`BACKUP_FOLDER`] is left out on purpose: backups are the way back after a mistake, including
+/// this one.
+pub fn data_folders(roaming: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
+    [roaming, local]
+        .into_iter()
+        .flatten()
+        .map(|base| base.join(APP_DATA_FOLDER))
+        .collect()
+}
+
+/// `cmd.exe /C` script that deletes the running uninstaller once it has exited, then its folder.
+///
+/// Both paths are exact (no wildcards), and `rmdir` without `/S` only removes an empty folder, so
+/// this cannot reach a neighbour such as `UsageDeck Backups` or files someone put in the folder.
+pub fn self_delete_script(self_exe: &Path, install_dir: &Path) -> String {
+    format!(
+        "\"ping 127.0.0.1 -n 2 > NUL & del /F /Q \"{}\" & rmdir \"{}\"\"",
+        self_exe.display(),
+        install_dir.display()
+    )
+}
+
 /// Format the `DisplayIcon` registry value pointing at the installed executable's primary icon.
 pub fn display_icon_value(install_dir: &Path) -> String {
     format!("{},0", install_dir.join(MAIN_BINARY_NAME).display())
@@ -730,6 +758,57 @@ mod tests {
             display_icon_value(dir),
             format!("{},0", expected_exe.display())
         );
+    }
+
+    #[test]
+    fn deleting_data_removes_only_the_app_data_folders_and_never_the_backups() {
+        let roaming = Path::new(r"C:\Users\alice\AppData\Roaming");
+        let local = Path::new(r"C:\Users\alice\AppData\Local");
+        let deleted = data_folders(Some(roaming), Some(local));
+        assert_eq!(
+            deleted,
+            [
+                roaming.join("com.usagedeck.app"),
+                local.join("com.usagedeck.app"),
+            ]
+        );
+
+        let backups = local.join("UsageDeck Backups");
+        assert_eq!(local.join(BACKUP_FOLDER), backups);
+        for dir in &deleted {
+            assert!(!backups.starts_with(dir), "{}", dir.display());
+        }
+
+        // A folder Windows cannot name is skipped; it never turns into a path of its own.
+        assert_eq!(
+            data_folders(None, Some(local)),
+            [local.join("com.usagedeck.app")]
+        );
+        assert!(data_folders(None, None).is_empty());
+    }
+
+    #[test]
+    fn removing_the_default_install_folder_cannot_reach_the_backups() {
+        let local = Path::new(r"C:\Users\Jane Doe\AppData\Local");
+        let install_dir = target_install_dir(None, None, local);
+        let backups = local.join(BACKUP_FOLDER);
+        assert_ne!(install_dir, backups);
+        assert!(!backups.starts_with(&install_dir));
+
+        let exe = install_dir.join(UNINSTALLER_NAME);
+        let script = self_delete_script(&exe, &install_dir);
+        assert_eq!(
+            script,
+            format!(
+                "\"ping 127.0.0.1 -n 2 > NUL & del /F /Q \"{}\" & rmdir \"{}\"\"",
+                exe.display(),
+                install_dir.display()
+            )
+        );
+        // No recursion and no wildcards: only this one folder, and only once it is empty.
+        for forbidden in ["/S", "*", "?", "Backups"] {
+            assert!(!script.contains(forbidden), "{forbidden} in {script}");
+        }
     }
 
     #[test]

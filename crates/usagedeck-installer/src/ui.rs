@@ -59,6 +59,13 @@ const WM_APP_WORKER: u32 = WM_APP + 1;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_ANIM_MS: u32 = 33;
 
+/// Said next to the "delete everything" checkbox, because the backups hold account data too.
+const BACKUPS_STAY_NOTE: &str = "Backups stay in %LOCALAPPDATA%\\UsageDeck Backups.\n\
+     They hold account names and encrypted keys until you delete them.";
+/// Said before going back to an older version.
+const DOWNGRADE_NOTE: &str = "Your data is kept. UsageDeck will offer the backup from before.";
+const DOWNGRADE_NOTE_NO_BACKUPS: &str = "Your settings, accounts and API keys are kept.";
+
 const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
 
 #[derive(Clone, Copy)]
@@ -477,6 +484,8 @@ struct UiState {
     desktop_shortcut: bool,
     start_with_windows: bool,
     delete_data_on_uninstall: bool,
+    /// Backups exist on this PC (they outlive an uninstall).
+    has_backups: bool,
     phase: Phase,
     hovered: Option<HitTarget>,
     tracking_leave: bool,
@@ -490,6 +499,15 @@ impl UiState {
 
     fn is_busy(&self) -> bool {
         matches!(self.phase, Phase::Busy { .. })
+    }
+
+    /// Top of the Uninstall / Cancel buttons: lower when the note about backups sits above them.
+    fn uninstall_buttons_y(&self) -> f32 {
+        if self.has_backups {
+            268.0
+        } else {
+            232.0
+        }
     }
 
     fn hit_regions(&self) -> Vec<(DipRect, HitTarget)> {
@@ -530,12 +548,13 @@ impl UiState {
                     HitTarget::DeleteDataCheckbox,
                 ));
                 let btn_w = (inner_w - 12.0) / 2.0;
+                let btn_y = self.uninstall_buttons_y();
                 out.push((
-                    DipRect::new(CARD_PAD_DIP, 232.0, btn_w, 42.0),
+                    DipRect::new(CARD_PAD_DIP, btn_y, btn_w, 42.0),
                     HitTarget::ConfirmUninstall,
                 ));
                 out.push((
-                    DipRect::new(CARD_PAD_DIP + btn_w + 12.0, 232.0, btn_w, 42.0),
+                    DipRect::new(CARD_PAD_DIP + btn_w + 12.0, btn_y, btn_w, 42.0),
                     HitTarget::CancelUninstall,
                 ));
             }
@@ -601,6 +620,7 @@ pub fn run() -> Result<()> {
     let desktop_shortcut =
         action == Action::Install || install::desktop_shortcut_path().is_some_and(|p| p.exists());
     let start_with_windows = install::start_at_login();
+    let has_backups = install::has_backups();
 
     // SAFETY: Win32 window class registration, window creation, and message loop.
     unsafe {
@@ -665,6 +685,7 @@ pub fn run() -> Result<()> {
                 desktop_shortcut,
                 start_with_windows,
                 delete_data_on_uninstall: false,
+                has_backups,
                 phase: Phase::Idle,
                 hovered: None,
                 tracking_leave: false,
@@ -946,6 +967,7 @@ fn handle_click(state: &mut UiState, target: HitTarget) -> bool {
         }
         HitTarget::UninstallLink => {
             state.delete_data_on_uninstall = false;
+            state.has_backups = install::has_backups();
             state.hovered = None;
             state.phase = Phase::ConfirmUninstall;
             paint_window(state);
@@ -1206,6 +1228,20 @@ fn draw_card(state: &UiState, rt: &ID2D1DCRenderTarget) -> Result<()> {
                 accent_fg,
             )?;
 
+            if state.action == Action::Downgrade {
+                r.draw_text(
+                    rt,
+                    if state.has_backups {
+                        DOWNGRADE_NOTE
+                    } else {
+                        DOWNGRADE_NOTE_NO_BACKUPS
+                    },
+                    &r.fmt_subtitle,
+                    DipRect::new(CARD_PAD_DIP, 273.0, inner_w, 24.0),
+                    text_sec,
+                )?;
+            }
+
             let loc_w = if state.action != Action::Install {
                 inner_w - 86.0
             } else {
@@ -1261,8 +1297,19 @@ fn draw_card(state: &UiState, rt: &ID2D1DCRenderTarget) -> Result<()> {
                 text,
             )?;
 
+            if state.has_backups {
+                r.draw_text(
+                    rt,
+                    BACKUPS_STAY_NOTE,
+                    &r.fmt_wrap,
+                    DipRect::new(CARD_PAD_DIP, 217.0, inner_w, 40.0),
+                    muted,
+                )?;
+            }
+
             let btn_w = (inner_w - 12.0) / 2.0;
-            let confirm_rect = DipRect::new(CARD_PAD_DIP, 232.0, btn_w, 42.0);
+            let btn_y = state.uninstall_buttons_y();
+            let confirm_rect = DipRect::new(CARD_PAD_DIP, btn_y, btn_w, 42.0);
             r.fill_rounded(
                 rt,
                 confirm_rect,
@@ -1275,7 +1322,7 @@ fn draw_card(state: &UiState, rt: &ID2D1DCRenderTarget) -> Result<()> {
             )?;
             r.draw_text(rt, "Uninstall", &r.fmt_btn, confirm_rect, text)?;
 
-            let cancel_rect = DipRect::new(CARD_PAD_DIP + btn_w + 12.0, 232.0, btn_w, 42.0);
+            let cancel_rect = DipRect::new(CARD_PAD_DIP + btn_w + 12.0, btn_y, btn_w, 42.0);
             r.fill_rounded(
                 rt,
                 cancel_rect,
@@ -1355,11 +1402,16 @@ fn draw_card(state: &UiState, rt: &ID2D1DCRenderTarget) -> Result<()> {
                 text,
             )?;
 
-            let note = warning.as_deref().unwrap_or(if *uninstalled {
-                "All selected UsageDeck files and shortcuts have been removed."
-            } else {
-                "Ready to monitor your AI usage right from the Windows taskbar."
-            });
+            let note = warning
+                .as_deref()
+                .unwrap_or(if *uninstalled && state.has_backups {
+                    "UsageDeck and its shortcuts have been removed. Your backups are still in \
+                 %LOCALAPPDATA%\\UsageDeck Backups."
+                } else if *uninstalled {
+                    "All selected UsageDeck files and shortcuts have been removed."
+                } else {
+                    "Ready to monitor your AI usage right from the Windows taskbar."
+                });
             r.draw_text(
                 rt,
                 note,

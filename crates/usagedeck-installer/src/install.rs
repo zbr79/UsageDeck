@@ -3,7 +3,7 @@
 
 use crate::decide::{
     self, DesktopShortcutPolicy, InstallPlan, UninstallPlan, Version, APP_DATA_FOLDER,
-    MAIN_BINARY_NAME, PRODUCT_NAME, UNINSTALLER_NAME,
+    BACKUP_FOLDER, MAIN_BINARY_NAME, PRODUCT_NAME, UNINSTALLER_NAME,
 };
 use crate::shortcut;
 use std::ffi::c_void;
@@ -22,7 +22,7 @@ use windows::Win32::System::Environment::GetCommandLineW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -139,6 +139,11 @@ fn roaming_app_data_dir() -> Option<PathBuf> {
 
 fn settings_file() -> Option<PathBuf> {
     roaming_app_data_dir().map(|d| d.join(APP_DATA_FOLDER).join("settings.json"))
+}
+
+/// Whether UsageDeck has kept backups on this PC (`%LOCALAPPDATA%\UsageDeck Backups`).
+pub fn has_backups() -> bool {
+    local_app_data_dir().is_some_and(|d| d.join(BACKUP_FOLDER).is_dir())
 }
 
 /// Current `startAtLogin` preference (defaults to `true` on a fresh machine).
@@ -335,11 +340,9 @@ pub fn uninstall_with_progress(
 
     if plan.delete_data {
         on_progress(0.88, "Removing application data & saved keys…");
-        if let Some(roaming) = roaming_app_data_dir() {
-            let _ = std::fs::remove_dir_all(roaming.join(APP_DATA_FOLDER));
-        }
-        if let Some(local) = local_app_data_dir() {
-            let _ = std::fs::remove_dir_all(local.join(APP_DATA_FOLDER));
+        let (roaming, local) = (roaming_app_data_dir(), local_app_data_dir());
+        for dir in decide::data_folders(roaming.as_deref(), local.as_deref()) {
+            let _ = std::fs::remove_dir_all(dir);
         }
         delete_usagedeck_credentials();
     }
@@ -436,11 +439,7 @@ fn cleanup_uninstaller_and_dir(uninstaller_path: &Path, install_dir: &Path) {
             // from %TEMP% (so it does not hold a handle on `install_dir`) to delete the
             // uninstaller binary and remove the directory if now empty. Use `raw_arg` so
             // Rust does not escape inner quotes as `\"` (which cmd.exe does not unescape).
-            let script = format!(
-                "\"ping 127.0.0.1 -n 2 > NUL & del /F /Q \"{}\" & rmdir \"{}\"\"",
-                self_exe.display(),
-                install_dir.display()
-            );
+            let script = decide::self_delete_script(&self_exe, install_dir);
             let _ = Command::new("cmd.exe")
                 .arg("/C")
                 .raw_arg(&script)
@@ -604,7 +603,9 @@ fn wide(s: &str) -> Vec<u16> {
 fn reg_read_string(subkey: &str, name: &str) -> Option<String> {
     let subkey = wide(subkey);
     let name = wide(name);
-    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    // Also covers REG_EXPAND_SZ values, which arrive expanded as REG_SZ. Asking for that type as
+    // well makes Wine and older Windows refuse the call.
+    let flags = RRF_RT_REG_SZ;
     let mut bytes = 0u32;
 
     // SAFETY: size query on NUL-terminated UTF-16 registry paths.
@@ -782,13 +783,15 @@ fn delete_usagedeck_credentials() {
         let mut targets = Vec::new();
         for i in 0..count as usize {
             let entry = *creds.add(i);
-            if entry.is_null()
-                || (*entry).cred_type != CRED_TYPE_GENERIC
-                || (*entry).target_name.is_null()
-            {
+            if entry.is_null() {
                 continue;
             }
-            let target = read_wide_ptr((*entry).target_name);
+            // Wine packs these structs without alignment, so copy instead of borrowing.
+            let entry = entry.read_unaligned();
+            if entry.cred_type != CRED_TYPE_GENERIC || entry.target_name.is_null() {
+                continue;
+            }
+            let target = read_wide_ptr(entry.target_name);
             if decide::is_usagedeck_credential_target(&target) {
                 targets.push(target);
             }
