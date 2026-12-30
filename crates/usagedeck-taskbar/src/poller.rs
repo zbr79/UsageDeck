@@ -247,6 +247,7 @@ pub fn start_poller(
             };
             let core = Core::new(Store::new(data_dir, Box::new(CredentialVault)));
             claude_logs::start_scanner(core.spend.clone());
+            usagedeck_core::usage::price_list::start(core.store.dir());
 
             // Initial fetch immediately on launch.
             let snap = rt.block_on(poll_snapshot(&core));

@@ -69,11 +69,12 @@ $NeverRestored = @('last-version.txt', 'update-hold.json')
 #   usage-cache.json        last known numbers, written again whenever a provider is polled
 #   claude-logs-index.json  how far the Claude Code logs were read, written again by the scanner
 #   spend-buckets.json      belongs to that index; compared by JSON value instead (see below)
+#   model-prices.json       the public price list, fetched again about once a day
 #   settings-window.json, window-pos.json   window positions, written when a window moves or closes
 # The restores from the command line are compared without this list, because then nothing runs.
 $WrittenWhileRunning = @(
-    'usage-cache.json', 'claude-logs-index.json', 'spend-buckets.json', 'settings-window.json',
-    'window-pos.json'
+    'usage-cache.json', 'claude-logs-index.json', 'spend-buckets.json', 'model-prices.json',
+    'settings-window.json', 'window-pos.json'
 )
 
 $Alice = 'alice.tester@example.com'

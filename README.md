@@ -128,6 +128,9 @@ UsageDeck v2.0.0 keeps full compatibility with v1.x data directories:
 - **Backups**: `%LOCALAPPDATA%\UsageDeck Backups` (see
   [Backups and going back](#backups-and-going-back)).
 - **Logs & crash reports**: `%LOCALAPPDATA%\com.usagedeck.app\logs\`.
+- **Model prices**: about once a day UsageDeck fetches [LiteLLM's public price
+  list](https://github.com/BerriAI/litellm) (MIT) from GitHub, so new models have a price without an
+  update. The request carries nothing about you or your usage.
 
 ---
 
@@ -200,8 +203,9 @@ cargo build --release --bin UsageDeck-Setup
 Nothing is ever published by a push or a merge. A release reaches every installed copy within
 minutes, because the app updates itself, so it takes a person who starts it on purpose:
 
-1. Bump `version` under `[workspace.package]` in root `Cargo.toml` and merge to `main`.
-2. On GitHub, open **Actions → Release → Run workflow**, keep the branch on `main`, type the exact
+1. Run `scripts/update-model-prices.ps1` to refresh the built-in model prices, and look at the diff.
+2. Bump `version` under `[workspace.package]` in root `Cargo.toml` and merge to `main`.
+3. On GitHub, open **Actions → Release → Run workflow**, keep the branch on `main`, type the exact
    version (e.g. `2.17.0`), and run it.
 
 The **Release** workflow (`.github/workflows/release.yml`) stops without publishing anything unless

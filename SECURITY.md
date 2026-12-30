@@ -141,6 +141,7 @@ All in `%APPDATA%\com.usagedeck.app`, protected by your Windows account's file p
 | `usage-cache.json`   | Last known usage, account emails / plans    | Shown as `cached` when providers are unreachable   |
 | `usage-history.jsonl` | Past usage percentages per account         | Account ids hashed                                 |
 | `claude-logs-index.json`, `spend-buckets.json` | Which Claude Code logs were read (with their folder names), token totals per minute and model | No message text |
+| `model-prices.json`  | Public prices of AI models                  | Nothing about you. Checked before use; a strange list is refused |
 | `window-pos.json`    | Widget position                             |                                                    |
 | `last-version.txt`   | UsageDeck version that ran last             | Shows an update or a step back at the next start   |
 | `update-hold.json`   | That automatic updates are off, and the version you went back from | Only there while they are off |
@@ -197,8 +198,8 @@ command line) also removes `%APPDATA%\com.usagedeck.app`, `%LOCALAPPDATA%\com.us
 
 **Inbound.** None. UsageDeck opens no listening socket.
 
-**Outbound.** HTTPS (TLS 1.2+, `rustls`, zero redirects) to each provider's own usage endpoint, and
-nothing else:
+**Outbound.** HTTPS (TLS 1.2+, `rustls`, zero redirects) to each provider's own usage endpoint, to
+GitHub for updates and for a public list of model prices, and nothing else:
 
 | Provider                  | Endpoint                                                                                                           | Credential sent                                         |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
@@ -214,6 +215,7 @@ nothing else:
 | Antigravity               | `POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` (fallback `cloudcode-pa.googleapis.com`) | Antigravity Google OAuth token (`Authorization: Bearer`) |
 | GitHub Copilot            | `GET https://api.github.com/copilot_internal/user` (only when turned on)                                           | Copilot CLI or GitHub CLI token (`Authorization: Bearer`) |
 | Updater                   | `GET https://api.github.com/repos/zbr79/UsageDeck/releases/latest` (+ SHA-256 verified release asset)              | None                                                    |
+| Model prices              | `GET https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`, about once a day (at most every 6 hours, when a model without a price is in use) | None; the request says nothing about you or your usage |
 
 Each token goes only to its own provider. No telemetry, no analytics, no third-party token-refresh
 endpoints.
