@@ -13,6 +13,8 @@ use crate::settings_dialog::layout::{
     SIDEBAR_W_DIP,
 };
 use crate::settings_dialog::theme::{rgba, with_alpha, BadgeColors, SettingsPalette};
+use crate::settings_dialog::usage_page::paint::{Canvas, UsagePainter};
+use std::cell::RefCell;
 use usagedeck_core::store::{TaskbarExhaustedStyle, TaskbarMeterStyle};
 use usagedeck_core::view::{BarSeverity, ProviderKind};
 use windows::core::{w, Result};
@@ -22,7 +24,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -69,6 +71,7 @@ pub struct SettingsRenderer {
     fmt_cell_pct: IDWriteTextFormat,
     fmt_cell_reset: IDWriteTextFormat,
     fmt_toast: IDWriteTextFormat,
+    usage: RefCell<UsagePainter>,
 }
 
 impl SettingsRenderer {
@@ -214,6 +217,7 @@ impl SettingsRenderer {
                 fmt_cell_pct,
                 fmt_cell_reset,
                 fmt_toast,
+                usage: RefCell::default(),
             })
         }
     }
@@ -240,10 +244,16 @@ impl SettingsRenderer {
                 let width_px = (rc.right - rc.left).max(0);
                 let height_px = (rc.bottom - rc.top).max(0);
                 if width_px > 0 && height_px > 0 {
+                    // Elsewhere the whole window is drawn, as the spend chart needs. The Usage page
+                    // follows the pointer, so there only the part that changed is.
+                    let part = if layout.usage.is_some() {
+                        ps.rcPaint
+                    } else {
+                        rc
+                    };
                     let _ = self.paint_to_dc(
                         paint_dc,
-                        width_px,
-                        height_px,
+                        part,
                         dpi,
                         pal,
                         layout,
@@ -261,14 +271,24 @@ impl SettingsRenderer {
     unsafe fn paint_to_dc(
         &self,
         paint_dc: windows::Win32::Graphics::Gdi::HDC,
-        width_px: i32,
-        height_px: i32,
+        part_px: RECT,
         dpi: u32,
         pal: &SettingsPalette,
         layout: &SettingsLayout,
         hovered: Option<&Action>,
         scrollbar_hovered: bool,
     ) -> Result<()> {
+        let (width_px, height_px) = (part_px.right - part_px.left, part_px.bottom - part_px.top);
+        if width_px <= 0 || height_px <= 0 {
+            return Ok(());
+        }
+        let scale = (dpi as f32 / 96.0).max(0.5);
+        let part = DipRect::new(
+            part_px.left as f32 / scale,
+            part_px.top as f32 / scale,
+            width_px as f32 / scale,
+            height_px as f32 / scale,
+        );
         let mem_dc = CreateCompatibleDC(Some(paint_dc));
         if mem_dc.is_invalid() {
             return Ok(());
@@ -323,9 +343,18 @@ impl SettingsRenderer {
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             rt.BeginDraw();
             rt.Clear(Some(&pal.page));
+            if part_px.left != 0 || part_px.top != 0 {
+                let mut moved = D2D1_BRUSH_PROPERTIES::default();
+                rt.GetTransform(&mut moved.transform);
+                moved.transform.M31 = -part.x;
+                moved.transform.M32 = -part.y;
+                rt.SetTransform(&moved.transform);
+            }
 
             let body_res = self.draw_scene(
                 &rt,
+                scale,
+                part,
                 pal,
                 layout,
                 hovered,
@@ -360,8 +389,8 @@ impl SettingsRenderer {
             // charts are inside content pane and toast is bottom-right; re-checking overlap).
             let _ = BitBlt(
                 paint_dc,
-                0,
-                0,
+                part_px.left,
+                part_px.top,
                 width_px,
                 height_px,
                 Some(mem_dc),
@@ -378,16 +407,123 @@ impl SettingsRenderer {
         draw_result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_scene(
         &self,
         rt: &ID2D1DCRenderTarget,
+        scale: f32,
+        part: DipRect,
         pal: &SettingsPalette,
         layout: &SettingsLayout,
         hovered: Option<&Action>,
         scrollbar_hovered: bool,
         chart_jobs: &mut Vec<ChartDrawJob>,
     ) -> Result<()> {
-        // ---- Left Sidebar ----
+        let canvas = Canvas {
+            rt,
+            d2d: &self.d2d,
+            dwrite: &self.dwrite,
+            pal,
+            scale,
+            part,
+        };
+        if part.x < SIDEBAR_W_DIP {
+            self.draw_sidebar(rt, pal, layout, hovered)?;
+        }
+
+        // ---- Right Content Pane (clipped & vertically scrolled) ----
+        // SAFETY: PushAxisAlignedClip is balanced by PopAxisAlignedClip below.
+        unsafe {
+            let clip = layout.content_viewport.to_d2d();
+            rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let scroll = layout.scroll_y;
+        let vp_top = layout.content_viewport.y;
+        let vp_bot = layout.content_viewport.y + layout.content_viewport.h;
+
+        let mut content_res: Result<()> = Ok(());
+        if let Some(usage) = &layout.usage {
+            content_res = self.usage.borrow_mut().paint(
+                &canvas,
+                &usage.view,
+                usage.hover.as_ref(),
+                hovered,
+                scroll,
+            );
+        }
+        for item in &layout.content_items {
+            if let Err(e) = self.draw_content_item(
+                rt,
+                pal,
+                item,
+                scroll,
+                vp_top,
+                vp_bot,
+                hovered,
+                layout.content_viewport,
+                chart_jobs,
+            ) {
+                content_res = Err(e);
+                break;
+            }
+        }
+
+        // SAFETY: matches PushAxisAlignedClip above.
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+        content_res?;
+
+        // ---- Where the keyboard is ----
+        if let Some(ring) = layout.focus_ring {
+            self.stroke_rounded(rt, ring, 6.0, 2.0, pal.accent)?;
+        }
+
+        // ---- Custom Scrollbar ----
+        if let Some(ref sb) = layout.scrollbar {
+            let color = if scrollbar_hovered {
+                pal.scrollbar_thumb_hover
+            } else {
+                pal.scrollbar_thumb
+            };
+            self.fill_rounded(rt, sb.thumb, 3.0, color)?;
+        }
+
+        // ---- Tooltip of the Usage page ----
+        if let Some(hover) = layout.usage.as_ref().and_then(|u| u.hover.as_ref()) {
+            self.usage.borrow_mut().paint_tip(&canvas, hover)?;
+        }
+
+        // ---- Bottom-right inline toast ----
+        if let Some((ref rect, ref msg)) = layout.toast {
+            self.fill_rounded(rt, *rect, 6.0, pal.toast_bg)?;
+            self.stroke_rounded(rt, *rect, 6.0, 1.0, pal.toast_border)?;
+            if pal.is_gemini_gem {
+                let bar = DipRect::new(rect.x + 1.0, rect.y + 6.0, 2.5, (rect.h - 12.0).max(8.0));
+                self.fill_rounded(rt, bar, 1.25, pal.accent)?;
+            }
+            let dot = DipRect::new(rect.x + 13.0, rect.y + (rect.h - 7.0) * 0.5, 7.0, 7.0);
+            self.fill_rounded(rt, dot, 3.5, pal.accent)?;
+            let text_rect = DipRect::new(rect.x + 27.0, rect.y, (rect.w - 37.0).max(20.0), rect.h);
+            let toast_fg = if pal.is_light {
+                rgba(255, 255, 255, 0.96)
+            } else {
+                pal.text
+            };
+            self.draw_text(rt, msg, &self.fmt_toast, text_rect, toast_fg)?;
+        }
+
+        Ok(())
+    }
+
+    fn draw_sidebar(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        pal: &SettingsPalette,
+        layout: &SettingsLayout,
+        hovered: Option<&Action>,
+    ) -> Result<()> {
         self.fill_rect(
             rt,
             DipRect::new(0.0, 0.0, SIDEBAR_W_DIP, layout.client_h),
@@ -494,70 +630,6 @@ impl SettingsRenderer {
                 pal.text
             };
             self.draw_text(rt, label, &self.fmt_nav_active, lbl_rect, lbl_fg)?;
-        }
-
-        // ---- Right Content Pane (clipped & vertically scrolled) ----
-        // SAFETY: PushAxisAlignedClip is balanced by PopAxisAlignedClip below.
-        unsafe {
-            let clip = layout.content_viewport.to_d2d();
-            rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        }
-
-        let scroll = layout.scroll_y;
-        let vp_top = layout.content_viewport.y;
-        let vp_bot = layout.content_viewport.y + layout.content_viewport.h;
-
-        let mut content_res: Result<()> = Ok(());
-        for item in &layout.content_items {
-            if let Err(e) = self.draw_content_item(
-                rt,
-                pal,
-                item,
-                scroll,
-                vp_top,
-                vp_bot,
-                hovered,
-                layout.content_viewport,
-                chart_jobs,
-            ) {
-                content_res = Err(e);
-                break;
-            }
-        }
-
-        // SAFETY: matches PushAxisAlignedClip above.
-        unsafe {
-            rt.PopAxisAlignedClip();
-        }
-        content_res?;
-
-        // ---- Custom Scrollbar ----
-        if let Some(ref sb) = layout.scrollbar {
-            let color = if scrollbar_hovered {
-                pal.scrollbar_thumb_hover
-            } else {
-                pal.scrollbar_thumb
-            };
-            self.fill_rounded(rt, sb.thumb, 3.0, color)?;
-        }
-
-        // ---- Bottom-right inline toast ----
-        if let Some((ref rect, ref msg)) = layout.toast {
-            self.fill_rounded(rt, *rect, 6.0, pal.toast_bg)?;
-            self.stroke_rounded(rt, *rect, 6.0, 1.0, pal.toast_border)?;
-            if pal.is_gemini_gem {
-                let bar = DipRect::new(rect.x + 1.0, rect.y + 6.0, 2.5, (rect.h - 12.0).max(8.0));
-                self.fill_rounded(rt, bar, 1.25, pal.accent)?;
-            }
-            let dot = DipRect::new(rect.x + 13.0, rect.y + (rect.h - 7.0) * 0.5, 7.0, 7.0);
-            self.fill_rounded(rt, dot, 3.5, pal.accent)?;
-            let text_rect = DipRect::new(rect.x + 27.0, rect.y, (rect.w - 37.0).max(20.0), rect.h);
-            let toast_fg = if pal.is_light {
-                rgba(255, 255, 255, 0.96)
-            } else {
-                pal.text
-            };
-            self.draw_text(rt, msg, &self.fmt_toast, text_rect, toast_fg)?;
         }
 
         Ok(())

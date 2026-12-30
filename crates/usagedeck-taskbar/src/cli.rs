@@ -92,13 +92,25 @@ pub fn try_run_args(args: &[String]) -> Option<i32> {
     })
 }
 
-/// True when the command line asks for the settings dialog: `usagedeck.exe --settings`.
-pub fn wants_settings<I, S>(args: I) -> bool
+/// The page of the Settings window to open at the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartPage {
+    General,
+    Usage,
+}
+
+/// Whether the command line asks for the Settings window: `usagedeck.exe --settings`, or
+/// `--settings=usage` for its Usage page.
+pub fn settings_page<I, S>(args: I) -> Option<StartPage>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    args.into_iter().any(|a| a.as_ref() == "--settings")
+    args.into_iter().find_map(|a| match a.as_ref() {
+        "--settings" => Some(StartPage::General),
+        "--settings=usage" => Some(StartPage::Usage),
+        _ => None,
+    })
 }
 
 /// True when the command line asks for preview demo mode: `usagedeck.exe --demo`.
@@ -646,19 +658,14 @@ mod tests {
     #[test]
     fn settings_and_demo_flags_are_found_anywhere_in_argv() {
         let exe = r"C:\Users\me\AppData\Local\UsageDeck\usagedeck.exe";
-        assert!(wants_settings([exe, "--settings"]));
-        assert!(wants_settings(vec![
-            exe.to_string(),
-            "--foo".into(),
-            "--settings".into(),
-        ]));
-        assert!(!wants_settings([exe]));
-        assert!(!wants_settings([
-            exe,
-            "--setting",
-            "settings",
-            "--settings=1",
-        ]));
+        let general = Some(StartPage::General);
+        assert_eq!(settings_page([exe, "--settings"]), general);
+        assert_eq!(settings_page([exe, "--foo", "--settings"]), general);
+        let usage = Some(StartPage::Usage);
+        assert_eq!(settings_page([exe, "--settings=usage"]), usage);
+        assert_eq!(settings_page([exe]), None);
+        let near = [exe, "--setting", "settings", "--settings=1"];
+        assert_eq!(settings_page(near), None);
 
         assert!(wants_demo([exe, "--demo"]));
         assert!(!wants_demo([exe, "--dump"]));

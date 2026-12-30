@@ -61,10 +61,11 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = cli::wants_demo(&args);
-    let open_settings_on_start = cli::wants_settings(&args);
+    let open_settings_on_start = cli::settings_page(&args);
+    settings_dialog::usage_page::set_demo(demo);
     let explicit_updated = cli::wants_updated(&args);
     log::info!(
-        "UsageDeck v{} starting (demo={demo}, settings={open_settings_on_start})",
+        "UsageDeck v{} starting (demo={demo}, settings={open_settings_on_start:?})",
         env!("CARGO_PKG_VERSION")
     );
     if let Some(pid) = cli::after_exit_pid(&args) {

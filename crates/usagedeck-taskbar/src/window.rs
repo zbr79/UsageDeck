@@ -25,6 +25,7 @@ use crate::render::{
     apply_collapse_to_layout, compute_update_flash_frame, set_strip_alpha, strip_clock_ms,
     Renderer, StripFrame, StripView,
 };
+use crate::cli::StartPage;
 use crate::settings_dialog;
 use crate::taskbar::{query_taskbar, StableStripAnchor, TaskbarMetrics, TaskbarTheme};
 use crate::tooltip::{
@@ -339,53 +340,28 @@ fn log_status_if_changed(state: &mut AppState, summary: String) {
     }
 }
 
+type OnChanged = Box<dyn Fn() + Send + Sync>;
+type OnCheckUpdates = Option<Box<dyn Fn(HWND) + Send + Sync>>;
+
 fn open_settings_ui() {
     open_settings_on_page_ui(None);
 }
 
 fn open_settings_on_page_ui(provider: Option<ProviderKind>) {
-    let Some((strip_hwnd, menu_to_hide, poller_tx, updater_for_btn)) = try_with_state(|state| {
-        clear_hover_card_state(state);
-        let menu_hwnd = state
-            .context_menu
-            .as_mut()
-            .and_then(ContextMenuWindow::prepare_hide);
-        state.updater.set_pause_auto_install(true);
-        (
-            state.strip_hwnd,
-            menu_hwnd,
-            state.poller_tx.clone(),
-            state.updater.clone(),
-        )
-    }) else {
-        return;
-    };
-    if let Some(menu_hwnd) = menu_to_hide {
-        ContextMenuWindow::hide_hwnd(menu_hwnd);
-    }
-
-    settings_dialog::open_settings_dialog_on_page(
-        strip_hwnd,
-        provider,
-        Box::new(move || {
-            if let Some(ref tx) = poller_tx {
-                let _ = tx.send(PollerCmd::RefreshNow);
-            }
-        }),
-        Some(Box::new(move |_hwnd| {
-            if updater_for_btn.ready_version().is_some() {
-                if let Err(e) = updater_for_btn.install_now() {
-                    log::warn!("install_now failed: {e}");
-                    let _ = updater_for_btn.check_now();
-                }
-            } else {
-                let _ = updater_for_btn.check_now();
-            }
-        })),
-    );
+    open_settings_with(|strip, changed, check| {
+        settings_dialog::open_settings_dialog_on_page(strip, provider, changed, check);
+    });
 }
 
 fn open_settings_on_widget_ui() {
+    open_settings_with(settings_dialog::open_settings_dialog_on_widget);
+}
+
+fn open_settings_on_usage_ui() {
+    open_settings_with(settings_dialog::open_settings_dialog_on_usage);
+}
+
+fn open_settings_with(open: impl FnOnce(HWND, OnChanged, OnCheckUpdates)) {
     let Some((strip_hwnd, menu_to_hide, poller_tx, updater_for_btn)) = try_with_state(|state| {
         clear_hover_card_state(state);
         let menu_hwnd = state
@@ -406,7 +382,7 @@ fn open_settings_on_widget_ui() {
         ContextMenuWindow::hide_hwnd(menu_hwnd);
     }
 
-    settings_dialog::open_settings_dialog_on_widget(
+    open(
         strip_hwnd,
         Box::new(move || {
             if let Some(ref tx) = poller_tx {
@@ -2891,7 +2867,7 @@ pub fn run_ui(
     shared: Arc<SharedSnapshot>,
     updater: UpdaterHandle,
     demo: bool,
-    open_settings_on_start: bool,
+    open_settings_on_start: Option<StartPage>,
     just_updated: bool,
     startup_notice: Option<String>,
 ) -> Result<()> {
@@ -2993,8 +2969,10 @@ pub fn run_ui(
         });
 
         sync_and_paint_strip_ui();
-        if open_settings_on_start {
-            open_settings_ui();
+        match open_settings_on_start {
+            Some(StartPage::General) => open_settings_ui(),
+            Some(StartPage::Usage) => open_settings_on_usage_ui(),
+            None => {}
         }
         SetTimer(Some(strip_hwnd), TIMER_SYNC_ID, TIMER_SYNC_MS, None);
         SetTimer(Some(strip_hwnd), TIMER_ZORDER_ID, TIMER_ZORDER_MS, None);

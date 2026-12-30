@@ -8,9 +8,11 @@ use crate::settings_dialog::theme::{
     calibration_text, format_share_pct, format_snooze_duration, format_usd, format_usd_rate,
     plan_badge_tone, spend_series, BadgeTone, SpendRange,
 };
+use crate::settings_dialog::usage_page::{Hover, Room, UsageAction, UsagePage, UsageView};
 use crate::updater::parse_current_version;
 use chrono::{DateTime, Local};
 use std::collections::HashSet;
+use std::rc::Rc;
 use usagedeck_core::backup::{Backup, Trigger};
 use usagedeck_core::store::{
     AppSkin, PanelTheme, Settings, TaskbarExhaustedStyle, TaskbarMeterStyle, ThemeMode,
@@ -76,6 +78,7 @@ impl DipRect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PageId {
     General,
+    Usage,
     Widget,
     Style,
     Provider(ProviderKind),
@@ -85,6 +88,7 @@ impl PageId {
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Usage => "Usage",
             Self::Widget => "Widget",
             Self::Style => "Style",
             Self::Provider(p) => p.display_name(),
@@ -148,6 +152,7 @@ pub enum Action {
     ToggleDeepSeekPeakWarning,
     InstallAntigravityCli,
     SignInAntigravityCli,
+    Usage(UsageAction),
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +336,13 @@ pub struct ScrollbarGeometry {
     pub max_scroll: f32,
 }
 
+/// The Usage page as it was laid out, and what the pointer is on.
+#[derive(Clone, Debug)]
+pub struct UsageLayer {
+    pub view: Rc<UsageView>,
+    pub hover: Option<Hover>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SettingsLayout {
     pub client_h: f32,
@@ -344,6 +356,11 @@ pub struct SettingsLayout {
     pub scrollbar: Option<ScrollbarGeometry>,
     pub hits: Vec<HitRegion>,
     pub row_context_hits: Vec<HitRegion>,
+    /// Every control in the order Tab goes through them, scrolled but not cut off at the window.
+    pub tab_stops: Vec<HitRegion>,
+    /// Around the control the keyboard is on.
+    pub focus_ring: Option<DipRect>,
+    pub usage: Option<UsageLayer>,
     pub toast: Option<(DipRect, String)>,
 }
 
@@ -376,6 +393,8 @@ pub struct LayoutInput<'a> {
     pub scroll_y: f32,
     pub now_ms: u64,
     pub toast: Option<&'a str>,
+    /// What the Usage page shows, and the device pixels per DIP it is drawn at.
+    pub usage: Option<(&'a UsagePage, f32)>,
 }
 
 pub fn provider_enabled(settings: &Settings, wp: WidgetProvider) -> bool {
@@ -574,6 +593,7 @@ pub fn build_layout(input: &LayoutInput<'_>) -> SettingsLayout {
 
     for (page_id, show_dot) in [
         (PageId::General, update_ready),
+        (PageId::Usage, false),
         (PageId::Widget, false),
         (PageId::Style, false),
     ] {
@@ -642,8 +662,23 @@ pub fn build_layout(input: &LayoutInput<'_>) -> SettingsLayout {
     let col_x = content_viewport.x + CONTENT_PAD_X_DIP;
 
     let mut builder = ContentBuilder::new(col_x, col_w);
+    let mut usage = None;
     match input.page {
         PageId::General => build_general_page(&mut builder, input),
+        PageId::Usage => {
+            if let Some((page, scale)) = input.usage {
+                let room = Room {
+                    x: col_x,
+                    w: col_w,
+                    scale,
+                };
+                let view = page.view(room);
+                builder.y = view.height - CONTENT_PAD_BOTTOM_DIP;
+                builder.items = view.controls.clone();
+                builder.hits = view.hits.clone();
+                usage = Some((UsageLayer { view, hover: None }, scale));
+            }
+        }
         PageId::Widget => build_widget_page(&mut builder, input),
         PageId::Style => build_style_page(&mut builder, input),
         PageId::Provider(ProviderKind::OpenCode) => build_opencode_page(&mut builder, input),
@@ -652,11 +687,21 @@ pub fn build_layout(input: &LayoutInput<'_>) -> SettingsLayout {
 
     let content_height = builder.y + CONTENT_PAD_BOTTOM_DIP;
     let max_scroll = (content_height - ch).max(0.0);
-    let scroll_y = input.scroll_y.clamp(0.0, max_scroll);
+    let mut scroll_y = input.scroll_y.clamp(0.0, max_scroll);
+    let usage = usage.map(|(layer, scale)| {
+        // Its edges are on whole pixels, and have to stay there.
+        scroll_y = (scroll_y * scale).round() / scale;
+        layer
+    });
 
+    let mut tab_stops = hits.clone();
     // Shift content-space hit regions into client-space and clip to content_viewport.
     for h in builder.hits {
         let shifted = h.rect.offset_y(-scroll_y);
+        tab_stops.push(HitRegion {
+            rect: shifted,
+            ..h.clone()
+        });
         if shifted.y + shifted.h > content_viewport.y
             && shifted.y < content_viewport.y + content_viewport.h
         {
@@ -715,6 +760,9 @@ pub fn build_layout(input: &LayoutInput<'_>) -> SettingsLayout {
         scrollbar,
         hits,
         row_context_hits,
+        tab_stops,
+        focus_ring: None,
+        usage,
         toast,
     }
 }
@@ -2921,6 +2969,7 @@ mod tests {
                 scroll_y: 0.0,
                 now_ms: 1_700_000_000_000,
                 toast: None,
+            usage: None,
             });
             layout
                 .hits
@@ -3069,6 +3118,7 @@ mod tests {
             scroll_y: 0.0,
             now_ms: NOW_MS,
             toast: None,
+            usage: None,
         }
     }
 

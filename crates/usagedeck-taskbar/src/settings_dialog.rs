@@ -20,6 +20,7 @@ mod layout;
 mod modals;
 mod render;
 pub(crate) mod theme;
+pub(crate) mod usage_page;
 
 use crate::autostart;
 use crate::clipboard;
@@ -35,6 +36,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use theme::{apply_titlebar_theme, resolve_is_dark, SettingsPalette, SpendRange};
+use usage_page::host::{TIMER_USAGE_ID, WM_APP_USAGE, WM_APP_USAGE_EXPORTED};
+use usage_page::UsagePage;
 use usagedeck_core::backup::{self, default_backup_root, Backup, BackupError};
 use usagedeck_core::providers::{SeenAccounts, UsageCache};
 use usagedeck_core::store::{
@@ -58,7 +61,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
@@ -144,6 +148,11 @@ struct SettingsState {
     page: PageId,
     expanded_snoozed: Option<WidgetProvider>,
     spend_range: SpendRange,
+    usage: UsagePage,
+    /// How often the Usage page looks again; None while it is not in sight.
+    usage_every_ms: Option<u32>,
+    /// What the keyboard is on.
+    focus: Option<Action>,
     scroll_y: f32,
     hovered_action: Option<Action>,
     scrollbar_hovered: bool,
@@ -277,6 +286,15 @@ pub fn open_settings_dialog_on_widget(
     on_check_updates: Option<Box<dyn Fn(HWND) + Send + Sync>>,
 ) {
     open_settings_dialog_on_target_page(owner, PageId::Widget, true, on_changed, on_check_updates);
+}
+
+/// Open the Settings window on its **Usage** page (`--settings=usage`).
+pub fn open_settings_dialog_on_usage(
+    owner: HWND,
+    on_changed: Box<dyn Fn() + Send + Sync>,
+    on_check_updates: Option<Box<dyn Fn(HWND) + Send + Sync>>,
+) {
+    open_settings_dialog_on_target_page(owner, PageId::Usage, true, on_changed, on_check_updates);
 }
 
 fn open_settings_dialog_on_target_page(
@@ -454,6 +472,8 @@ fn open_settings_dialog_on_target_page(
     } else {
         BackupRun::Idle
     };
+    let saved_window = default_data_dir().and_then(|d| read_json(&d.join(SETTINGS_WINDOW_FILE)));
+    let usage = UsagePage::restore(saved_window.as_ref());
     let initial_layout = build_layout(&LayoutInput {
         client_w: client_w_dip,
         client_h: client_h_dip,
@@ -473,6 +493,7 @@ fn open_settings_dialog_on_target_page(
         scroll_y: 0.0,
         now_ms: now_ms_u64(),
         toast: None,
+        usage: Some((&usage, (dpi as f32 / 96.0).max(0.5))),
     });
 
     let state = SettingsState {
@@ -490,6 +511,9 @@ fn open_settings_dialog_on_target_page(
         page: initial_page,
         expanded_snoozed: None,
         spend_range: SpendRange::Hours24,
+        usage,
+        usage_every_ms: None,
+        focus: None,
         scroll_y: 0.0,
         hovered_action: None,
         scrollbar_hovered: false,
@@ -512,6 +536,8 @@ fn open_settings_dialog_on_target_page(
     SETTINGS_STATE.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
+    // Starts the clock of the Usage page if that is the one in sight.
+    try_with_state(SettingsState::rebuild_layout);
 
     // Show window strictly OUTSIDE any RefCell borrow!
     // SAFETY: shows and focuses our own Settings window.
@@ -648,13 +674,14 @@ fn save_window_placement(hwnd: HWND) {
     }
     // SAFETY: queries standard Win32 maximized state for our own window.
     let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "x": rc.left,
         "y": rc.top,
         "width": width,
         "height": height,
         "maximized": maximized,
     });
+    try_with_state(|state| state.usage.remember(&mut payload));
     let _ = write_json_atomic(&dir.join(SETTINGS_WINDOW_FILE), &payload);
 }
 
@@ -980,8 +1007,10 @@ impl SettingsState {
             scroll_y: self.scroll_y,
             now_ms: now_ms_u64(),
             toast: self.toast.as_deref(),
+            usage: Some((&self.usage, self.scale())),
         });
         self.scroll_y = self.layout.scroll_y;
+        self.after_layout();
     }
 
     fn invalidate(&self) {
@@ -1140,6 +1169,7 @@ enum DeferredAction {
         is_dark: bool,
         current: Option<u32>,
     },
+    ExportUsage(usage_page::load::Request),
     QuitApp,
 }
 
@@ -1157,6 +1187,11 @@ fn execute_action(hwnd: HWND, action: Action) {
                 state.rebuild_layout();
                 state.invalidate();
                 new_title = Some(page.window_title());
+            }
+        }
+        Action::Usage(action) => {
+            if let Some(request) = state.act_on_usage(&action) {
+                deferred = DeferredAction::ExportUsage(request);
             }
         }
         Action::CheckUpdates => {
@@ -1692,6 +1727,7 @@ fn execute_action(hwnd: HWND, action: Action) {
         DeferredAction::PollSnapshot => spawn_settings_poll(),
         DeferredAction::SetAutomaticUpdates(on) => set_automatic_updates(on),
         DeferredAction::OpenRestoreMenu(backups) => run_restore_menu(hwnd, &backups),
+        DeferredAction::ExportUsage(request) => usage_page::host::run_export(hwnd, request),
         DeferredAction::QuitApp => {
             close_settings_window(hwnd);
             crate::window::post_quit_app();
@@ -2451,10 +2487,11 @@ unsafe extern "system" fn settings_wnd_proc(
                 };
 
                 if next_hover != state.hovered_action || sb_hover != state.scrollbar_hovered {
-                    state.hovered_action = next_hover;
+                    let before = std::mem::replace(&mut state.hovered_action, next_hover);
                     state.scrollbar_hovered = sb_hover;
-                    state.invalidate();
+                    state.invalidate_hovered(before.as_ref());
                 }
+                state.point_at((!sb_hover).then_some((x, y)));
             });
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
@@ -2470,6 +2507,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_MOUSELEAVE => {
             try_with_state(|state| {
                 state.tracking_leave = false;
+                state.point_at(None);
                 if state.hovered_action.is_some() || state.scrollbar_hovered {
                     state.hovered_action = None;
                     state.scrollbar_hovered = false;
@@ -2529,6 +2567,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             state.invalidate();
                         }
                         state.scrollbar_dragging = true;
+                        state.point_at(None);
                         return true;
                     }
                 }
@@ -2549,6 +2588,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     state.invalidate();
                     return None;
                 }
+                state.drop_focus();
                 let (x, y) = mouse_xy_dip(lparam, state.dpi);
                 state.hit_at(x, y).and_then(|(act, en)| en.then_some(act))
             })
@@ -2577,6 +2617,17 @@ unsafe extern "system" fn settings_wnd_proc(
             let ctrl_down = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
             if vk == usize::from(VK_ESCAPE.0) || (ctrl_down && vk == usize::from(b'W')) {
                 close_settings_window(hwnd);
+                return LRESULT(0);
+            }
+            if vk == usize::from(VK_TAB.0) && !ctrl_down {
+                let back = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+                try_with_state(|state| state.move_focus(back));
+                return LRESULT(0);
+            }
+            if vk == usize::from(VK_RETURN.0) || vk == usize::from(VK_SPACE.0) {
+                if let Some(action) = try_with_state(|state| state.focused_action()).flatten() {
+                    execute_action(hwnd, action);
+                }
                 return LRESULT(0);
             }
             let scroll_delta = if vk == usize::from(VK_DOWN.0) {
@@ -2621,6 +2672,10 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             if wparam.0 == TIMER_POLL_ID {
                 spawn_settings_poll();
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_USAGE_ID {
+                try_with_state(SettingsState::load_usage);
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2671,6 +2726,14 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_USAGE => {
+            try_with_state(SettingsState::take_usage);
+            LRESULT(0)
+        }
+        WM_APP_USAGE_EXPORTED => {
+            try_with_state(SettingsState::take_usage_export);
+            LRESULT(0)
+        }
         WM_APP_BACKUP_DONE => {
             let finished = PENDING_BACKUP.lock().ok().and_then(|mut slot| slot.take());
             if let Some(finished) = finished {
@@ -2695,6 +2758,7 @@ unsafe extern "system" fn settings_wnd_proc(
             SETTINGS_STATE.with(|cell| {
                 if let Ok(mut borrow) = cell.try_borrow_mut() {
                     if let Some(mut st) = borrow.take() {
+                        st.watch_usage(false);
                         if let Some(snap) = st.snapshot.take() {
                             if let Ok(mut last) = LAST_SETTINGS_SNAPSHOT.lock() {
                                 *last = Some(snap);
