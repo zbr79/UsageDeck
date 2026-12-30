@@ -73,7 +73,8 @@ first time (before it touches anything), before a restore, and whenever you clic
 Uninstalling UsageDeck leaves this folder alone; delete it yourself if you no longer want it.
 
 **How many are kept:** the 10 newest automatic ones, plus the newest one of each major version (2.x,
-3.x, …), plus every backup you made yourself.
+3.x, …), the last one from before each move to a higher major version, and the newest one of each of
+the last 12 minor versions (2.16, 2.17, …), plus every backup you made yourself.
 
 ### Restore a backup
 

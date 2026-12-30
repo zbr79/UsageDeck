@@ -179,8 +179,9 @@ fn main() {
 /// version change compared to `last-version.txt`, or upgrading from an older release that already
 /// wrote `settings.json` before `last-version.txt` existed), and persist `current_version`.
 ///
-/// Without `record` nothing is read or written and only the flag counts: a demo, or a pause that
-/// could not be saved, must leave the version change for the next start to find.
+/// Without `record` nothing is read or written and only the flag counts: a demo, a pause that could
+/// not be saved, or a file that could not be read must leave the version change for the next start
+/// to find.
 fn detect_just_updated(
     data_dir: Option<&std::path::Path>,
     current_version: &str,

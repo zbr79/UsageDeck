@@ -189,6 +189,12 @@ fn backup_now() -> i32 {
                     made.keys_unreadable
                 );
             }
+            if made.accounts_damaged {
+                eprintln!(
+                    "The account list is damaged: OpenCode keys could not be looked up, so they are \
+                     not in this backup"
+                );
+            }
             0
         }
         Err(e) => {
@@ -628,6 +634,7 @@ mod tests {
             bytes: 1_234,
             keys: 2,
             keys_unreadable: 0,
+            accounts_damaged: false,
         };
         assert_eq!(
             backup_line(&b),

@@ -8,10 +8,11 @@
 //! `RefCell` borrow because each modal runs its own nested Win32 message loop.
 
 use crate::settings_dialog::is_valid_opencode_key;
-use crate::settings_dialog::layout::missing_keys_text;
+use crate::settings_dialog::layout::{backup_time, missing_keys_text};
 use crate::settings_dialog::theme::apply_titlebar_theme;
 use std::cell::RefCell;
 use std::sync::Once;
+use usagedeck_core::backup::Backup;
 use usagedeck_core::store::{normalize_ymd_date, MAX_NICKNAME_LENGTH};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -230,16 +231,12 @@ pub fn confirm_remove_account(
     }
 }
 
-/// Confirm restoring the backup made at `when` (`No` is the default button).
-pub fn confirm_restore(owner: HWND, when: &str, keys_unreadable: usize) -> bool {
-    let missing = if keys_unreadable > 0 {
-        format!(
-            "\n\nWhen this backup was made, {}.",
-            missing_keys_text(keys_unreadable)
-        )
-    } else {
-        String::new()
-    };
+/// Confirm restoring `backup` (`No` is the default button).
+pub fn confirm_restore(owner: HWND, backup: &Backup) -> bool {
+    let when = backup_time(backup.created);
+    let missing = missing_keys_text(backup)
+        .map(|text| format!("\n\nWhen this backup was made, {text}."))
+        .unwrap_or_default();
     let msg = wide(&format!(
         "Put your data back to how it was on {when}?\n\nSettings, accounts, usage history and saved API keys will be replaced. Your current data is backed up first, so you can undo this.{missing}\n\nUsageDeck restarts to do it."
     ));

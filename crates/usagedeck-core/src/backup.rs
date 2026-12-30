@@ -26,18 +26,20 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Folder under `%LOCALAPPDATA%`. Not inside `com.usagedeck.app`, which uninstalling can delete.
 pub const BACKUP_FOLDER: &str = "UsageDeck Backups";
 /// Version of the app that last ran on this data. Never copied back by a restore.
 pub const LAST_VERSION_FILE: &str = "last-version.txt";
-/// Automatic backups kept, newest first (see [`prune`] for what is kept on top of these).
+/// Automatic backups kept, newest first (see [`way_back`] for what is kept on top of these).
 pub const KEEP_AUTOMATIC: usize = 10;
+/// Minor versions (2.16, 2.17, ...) whose newest backup is kept.
+const KEEP_MINORS: usize = 12;
 
 const MANIFEST_FILE: &str = "manifest.json";
 const DATA_FOLDER: &str = "data";
@@ -64,6 +66,9 @@ pub enum BackupError {
     NotFound(String),
     #[error("credential store error: {0}")]
     Vault(String),
+    /// Whoever wanted this backup stopped waiting for it, see [`create_unless`].
+    #[error("the backup was cancelled")]
+    Cancelled,
     /// A restore failed and so did putting the previous state back. The data folder is a mix of
     /// both; the previous state is complete in the backup `undo`.
     #[error("{why}. The data from before is saved in the backup {undo}")]
@@ -114,6 +119,9 @@ pub struct Backup {
     pub keys: usize,
     /// Keys that exist but could not be read when the backup was made.
     pub keys_unreadable: usize,
+    /// The account list was damaged, so nobody knows which accounts had a key: theirs are not in
+    /// this backup, and not counted in `keys_unreadable` either.
+    pub accounts_damaged: bool,
 }
 
 /// What a restore did.
@@ -153,6 +161,22 @@ pub fn create(
     create_with(data_dir, root, vault, request, &Plan::default())
 }
 
+/// Like [`create`], but gives up and leaves nothing behind once `cancelled` is set. Whoever sets it
+/// goes on to change the data, so a backup finished after that would hold a mix of old and new.
+pub fn create_unless(
+    cancelled: &AtomicBool,
+    data_dir: &Path,
+    root: &Path,
+    vault: &dyn KeyVault,
+    request: &BackupRequest<'_>,
+) -> Result<Backup, BackupError> {
+    let plan = Plan {
+        cancelled: Some(cancelled),
+        ..Plan::default()
+    };
+    create_with(data_dir, root, vault, request, &plan)
+}
+
 /// Complete backups, newest first. Unreadable folders are skipped and logged.
 pub fn list(root: &Path) -> Vec<Backup> {
     let entries = match std::fs::read_dir(root) {
@@ -188,18 +212,53 @@ pub fn verify(backup: &Backup) -> Result<(), BackupError> {
 }
 
 /// Delete old automatic backups. Kept: every manual one, the newest [`KEEP_AUTOMATIC`] automatic
-/// ones, and the newest one per major `data_version`, so the way back from a big release never
-/// ages out. Returns how many were deleted.
+/// ones, and every [`way_back`]. Returns how many were deleted.
 pub fn prune(root: &Path) -> usize {
     prune_except(root, &[])
 }
 
+/// Ids of the backups that stay however many came after them, so that no version is out of reach:
+/// - per major version, the one with the highest `data_version` (a clock that was wrong when it
+///   was made does not matter);
+/// - per major version, the newest one made for the move to a higher major version (the user may
+///   have gone back since and kept the newer data, which then counts as the older version's);
+/// - the newest one of each minor version, for the [`KEEP_MINORS`] minor versions seen last.
+///
+/// An undo backup is never offered as the way back, so it cannot stand in for one.
+pub fn way_back(newest_first: &[Backup]) -> HashSet<&str> {
+    let mut keep = HashSet::new();
+    let mut majors: HashMap<Option<u64>, &Backup> = HashMap::new();
+    let mut moved_up = HashSet::new();
+    let mut minors = HashSet::new();
+    for backup in newest_first {
+        if backup.trigger == Trigger::BeforeRestore {
+            continue;
+        }
+        let version = data_version_of(backup);
+        let highest = majors.entry(version.map(|v| v.major)).or_insert(backup);
+        if version > data_version_of(highest) {
+            *highest = backup;
+        }
+        let Some(v) = version else { continue };
+        let to = version_in(backup.to_version.as_deref());
+        let moves_up = to.is_some_and(|to| to.major > v.major) && moved_up.insert(v.major);
+        let of_minor = minors.len() < KEEP_MINORS && minors.insert((v.major, v.minor));
+        if moves_up || of_minor {
+            keep.insert(backup.id.as_str());
+        }
+    }
+    keep.extend(majors.into_values().map(|b| b.id.as_str()));
+    keep
+}
+
 /// Whether a start of `current` must make a backup first: the version changed since the last
 /// start, or no backup made by or for `current` exists yet (an earlier attempt failed). False
-/// without data, and false when the version handing over made one for this very update moments ago.
+/// without data, and false when the version handing over made one for this very update moments ago
+/// and nothing changed since.
 pub fn needs_startup_backup(
     data_dir: &Path,
     backups: &[Backup],
+    vault: &dyn KeyVault,
     data_version: Option<&str>,
     current: &str,
     now: DateTime<Local>,
@@ -213,6 +272,7 @@ pub fn needs_startup_backup(
             && b.data_version.as_deref().and_then(clean_version) == data_version
             && age >= TimeDelta::zero()
             && age <= TimeDelta::minutes(HANDOVER_MINUTES)
+            && still_holds(b, data_dir, vault)
     });
     let changed = data_version != current;
     let made_for_current = backups.iter().any(|b| {
@@ -221,6 +281,34 @@ pub fn needs_startup_backup(
                 && b.to_version.as_deref().and_then(clean_version) == current)
     });
     !handed_over && (changed || !made_for_current) && has_data(data_dir)
+}
+
+/// Whether the data folder and the saved keys are exactly what `backup` holds. When that cannot be
+/// told for sure: no.
+fn still_holds(backup: &Backup, data_dir: &Path, vault: &dyn KeyVault) -> bool {
+    let (Ok(manifest), Ok(files)) = (read_manifest(&backup.path), walk(data_dir)) else {
+        return false;
+    };
+    let same_files = files.len() == manifest.files.len()
+        && manifest
+            .files
+            .iter()
+            .all(|f| read_entry(data_dir, f).is_ok());
+    if !same_files || manifest.keys_unreadable > 0 || manifest.accounts_damaged {
+        return false;
+    }
+    let (Some(saved), Some(mut users)) = (
+        open_keys(&backup.path, &manifest),
+        account_users(&backup.path.join(DATA_FOLDER)),
+    ) else {
+        return false;
+    };
+    users.insert(CURSOR_API_KEY_USER.to_string());
+    users.iter().all(|user| {
+        let then = saved.iter().find(|k| k.user == *user).map(|k| &k.key);
+        let now = vault.get_checked(user).map(|key| key.map(Secret));
+        now.is_ok_and(|now| now.as_ref().filter(|key| !key.0.is_empty()) == then)
+    })
 }
 
 /// The backup to offer after going back from a newer version: the newest one whose data was last
@@ -235,7 +323,8 @@ pub fn best_for_downgrade(backups: &[Backup], current: Version) -> Option<&Backu
 }
 
 /// Put `id` back: verify it, back up the current state ([`Trigger::BeforeRestore`]), replace the
-/// data files and keys. Files the backup does not have are removed (they are in the undo backup).
+/// data files and keys. Files and keys the backup does not have are removed (they are in the undo
+/// backup; a key that is not in there stays, and so do all when the backup could not read some).
 /// `last-version.txt` and `update-hold.json` are left alone. If replacing fails halfway, the state
 /// from before is put back and the error returned; only [`BackupError::HalfRestored`] means that
 /// the data was changed.
@@ -335,6 +424,12 @@ struct Manifest {
     keys: usize,
     #[serde(default)]
     keys_unreadable: usize,
+    /// Vault users that were looked up and had no key, as [`user_hash`]: a restore deletes a key
+    /// they have by then.
+    #[serde(default)]
+    keys_absent: Vec<String>,
+    #[serde(default)]
+    accounts_damaged: bool,
     /// `keys.dpapi`, when there are any keys.
     #[serde(default)]
     keys_file: Option<Entry>,
@@ -374,6 +469,7 @@ impl Manifest {
             bytes: self.files.iter().fold(0, |n, f| n.saturating_add(f.size)),
             keys: self.keys,
             keys_unreadable: self.keys_unreadable,
+            accounts_damaged: self.accounts_damaged,
         }
     }
 
@@ -488,6 +584,17 @@ struct Plan<'a> {
     extra_users: &'a [String],
     /// A backup that must survive the pruning afterwards.
     keep: Option<&'a str>,
+    /// See [`create_unless`].
+    cancelled: Option<&'a AtomicBool>,
+}
+
+impl Plan<'_> {
+    fn check_cancelled(&self) -> Result<(), BackupError> {
+        match self.cancelled {
+            Some(flag) if flag.load(Ordering::SeqCst) => Err(BackupError::Cancelled),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Default for Plan<'_> {
@@ -497,6 +604,7 @@ impl Default for Plan<'_> {
             seal: dpapi_protect,
             extra_users: &[],
             keep: None,
+            cancelled: None,
         }
     }
 }
@@ -512,7 +620,7 @@ fn create_with(
     remove_stale_partials(root);
     let partial = root.join(partial_name(unix_secs()));
     let made = fill(&partial, data_dir, vault, request, plan)
-        .and_then(|manifest| Ok((publish(root, &partial, &manifest)?, manifest)));
+        .and_then(|manifest| Ok((publish(root, &partial, &manifest, plan)?, manifest)));
     let (id, manifest) = match made {
         Ok(made) => made,
         Err(e) => {
@@ -522,12 +630,17 @@ fn create_with(
     };
     let backup = manifest.describe(root, id);
     log::info!(
-        "backup {}: {} files, {} bytes, {} keys ({} unreadable)",
+        "backup {}: {} files, {} bytes, {} keys ({} unreadable{})",
         backup.id,
         backup.files,
         backup.bytes,
         backup.keys,
-        backup.keys_unreadable
+        backup.keys_unreadable,
+        if backup.accounts_damaged {
+            ", those of the accounts could not be looked up"
+        } else {
+            ""
+        }
     );
     // The new one is named too: with a clock that was once ahead it need not be the newest.
     let keep: Vec<&str> = plan.keep.into_iter().chain([backup.id.as_str()]).collect();
@@ -551,6 +664,7 @@ fn fill(
     for _ in 0..3 {
         let mut copied = false;
         for path in walk(data_dir)? {
+            plan.check_cancelled()?;
             let name = path.to_lowercase();
             if files.contains_key(&name) {
                 continue;
@@ -566,7 +680,14 @@ fn fill(
             break;
         }
     }
-    let users = vault_users(&data, plan.extra_users);
+    let accounts = account_users(&data);
+    let accounts_damaged = accounts.is_none();
+    if accounts_damaged {
+        log::warn!("backup: {ACCOUNTS_FILE} is damaged, its keys cannot be looked up");
+    }
+    let mut users = accounts.unwrap_or_default();
+    users.insert(CURSOR_API_KEY_USER.to_string());
+    users.extend(plan.extra_users.iter().cloned());
     let keys = save_keys(partial, &users, vault, plan.seal);
     let manifest = Manifest {
         format: FORMAT,
@@ -578,6 +699,8 @@ fn fill(
         files: files.into_values().collect(),
         keys: keys.saved,
         keys_unreadable: keys.unreadable,
+        keys_absent: keys.absent,
+        accounts_damaged,
         keys_file: keys.file,
     };
     write_new(
@@ -594,7 +717,12 @@ fn fill(
 
 /// Give a finished backup its real name. Windows refuses to rename a folder while anything (a
 /// virus scanner, usually) has a file in it open, so this waits a little longer than usual.
-fn publish(root: &Path, partial: &Path, manifest: &Manifest) -> Result<String, BackupError> {
+fn publish(
+    root: &Path,
+    partial: &Path,
+    manifest: &Manifest,
+    plan: &Plan<'_>,
+) -> Result<String, BackupError> {
     let base = manifest.base_id();
     let taken = |id: &str| std::fs::symlink_metadata(root.join(id)).is_ok();
     let mut attempt: u64 = 0;
@@ -603,6 +731,8 @@ fn publish(root: &Path, partial: &Path, manifest: &Manifest) -> Result<String, B
             .chain((2..).map(|n: u32| format!("{base}-{n}")))
             .find(|id| !taken(id))
             .unwrap_or_else(|| base.clone());
+        // Everything was read before this, so what gets a name is from before any cancelling.
+        plan.check_cancelled()?;
         match std::fs::rename(partial, root.join(&id)) {
             Ok(()) => return Ok(id),
             Err(e) if attempt >= 10 || !(is_busy(&e) || taken(&id)) => return Err(e.into()),
@@ -618,22 +748,16 @@ fn prune_except(root: &Path, keep: &[&str]) -> usize {
     // A backup made between the request and the restart must not cost the user the one they chose.
     let requested = read_if_there(&root.join(REQUEST_FILE)).ok().flatten();
     let requested = requested.and_then(|text| requested_id(&text));
-    let mut automatic = 0;
-    let mut majors = HashSet::new();
+    let mut automatic = list(root);
+    automatic.retain(|b| b.trigger != Trigger::Manual);
+    let way_back = way_back(&automatic);
     let mut deleted = 0;
-    for backup in list(root) {
-        if backup.trigger == Trigger::Manual {
+    for backup in automatic.iter().skip(KEEP_AUTOMATIC) {
+        let id = backup.id.as_str();
+        if way_back.contains(id) || keep.contains(&id) || requested.as_deref() == Some(id) {
             continue;
         }
-        automatic += 1;
-        // An undo backup is never offered as the way back, so it cannot stand in for one.
-        let way_back = backup.trigger != Trigger::BeforeRestore
-            && majors.insert(data_version_of(&backup).map(|v| v.major));
-        let in_use = keep.contains(&backup.id.as_str()) || requested.as_ref() == Some(&backup.id);
-        if automatic <= KEEP_AUTOMATIC || way_back || in_use {
-            continue;
-        }
-        match discard(root, &backup) {
+        match discard(root, backup) {
             Ok(()) => {
                 log::info!("backup {}: deleted, newer ones exist", backup.id);
                 deleted += 1;
@@ -706,29 +830,30 @@ struct SavedKey {
 struct KeysOutcome {
     saved: usize,
     unreadable: usize,
+    /// [`user_hash`] of everyone without a key.
+    absent: Vec<String>,
     file: Option<Entry>,
 }
 
-/// Vault users with a key to save: the accounts in the copy just made, the Cursor key, `extra`.
-fn vault_users(data: &Path, extra: &[String]) -> BTreeSet<String> {
-    let mut users: BTreeSet<String> = extra.iter().cloned().collect();
-    users.insert(CURSOR_API_KEY_USER.to_string());
+/// The vault users of the accounts listed in the folder `data`. `None` when the list is damaged.
+fn account_users(data: &Path) -> Option<BTreeSet<String>> {
     // Not `store::read_json`, which moves a damaged file aside.
-    let accounts = match read_if_there(&data.join(ACCOUNTS_FILE)) {
-        Ok(None) => return users,
-        Ok(Some(text)) => {
-            let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
-            serde_json::from_slice(text).ok()
-        }
-        Err(_) => None,
+    let text = match read_if_there(&data.join(ACCOUNTS_FILE)) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Some(BTreeSet::new()),
+        Err(_) => return None,
     };
-    if let Some(Value::Array(rows)) = accounts {
-        let emails = rows.iter().filter_map(|r| r.get("email")?.as_str());
-        users.extend(emails.map(str::to_lowercase));
-    } else {
-        log::warn!("backup: {ACCOUNTS_FILE} is damaged, its keys cannot be looked up");
-    }
-    users
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
+    let Ok(Value::Array(rows)) = serde_json::from_slice(text) else {
+        return None;
+    };
+    let emails = rows.iter().filter_map(|r| r.get("email")?.as_str());
+    Some(emails.map(str::to_lowercase).collect())
+}
+
+/// Stands for a vault user in the manifest, which names no account.
+fn user_hash(user: &str) -> String {
+    sha256_hex(user.as_bytes())
 }
 
 /// Seal the keys of `users` into `folder`. Whatever goes wrong here only costs the keys, never
@@ -741,13 +866,14 @@ fn save_keys(
 ) -> KeysOutcome {
     let mut keys = Vec::new();
     let mut unreadable = 0;
+    let mut absent = Vec::new();
     for user in users {
         match vault.get_checked(user) {
             Ok(Some(key)) if !key.is_empty() => keys.push(SavedKey {
                 user: user.clone(),
                 key: Secret(key),
             }),
-            Ok(_) => {}
+            Ok(_) => absent.push(user_hash(user)),
             // The error text stays out of the log: nothing promises that it is free of secrets.
             Err(_) => {
                 log::warn!("backup: the key of [{}] cannot be read", log_id(user));
@@ -758,6 +884,7 @@ fn save_keys(
     if keys.is_empty() {
         return KeysOutcome {
             unreadable,
+            absent,
             ..Default::default()
         };
     }
@@ -773,12 +900,14 @@ fn save_keys(
         let _ = std::fs::remove_file(&path);
         return KeysOutcome {
             unreadable: unreadable + keys.len(),
+            absent,
             ..Default::default()
         };
     }
     KeysOutcome {
         saved: keys.len(),
         unreadable,
+        absent,
         file,
     }
 }
@@ -873,6 +1002,8 @@ fn restore_with(
     let (keys_restored, keys_failed) = match keys {
         Some(keys) => {
             let saved = open_keys(&undo.path, &before).unwrap_or_default();
+            let accounts = account_users(&restored.path.join(DATA_FOLDER));
+            remove_keys(vault, &target, &keys, accounts.as_ref(), &saved);
             restore_keys(vault, &keys, &saved)
         }
         None => {
@@ -1023,6 +1154,36 @@ fn restore_keys(vault: &dyn KeyVault, keys: &[SavedKey], undo: &[SavedKey]) -> (
     (restored, keys.len() - restored)
 }
 
+/// Delete the keys that the state being restored did not have. `undo` is what the backup of the
+/// replaced state really holds: only a key found there, with the very value it has now, is deleted,
+/// so undoing the restore brings it back.
+fn remove_keys(
+    vault: &dyn KeyVault,
+    target: &Manifest,
+    keys: &[SavedKey],
+    accounts: Option<&BTreeSet<String>>,
+    undo: &[SavedKey],
+) {
+    if target.keys_unreadable > 0 {
+        return;
+    }
+    for saved in undo {
+        let user = &saved.user;
+        // Without its account, a key was no part of that state. The Cursor key has no account.
+        let no_account =
+            user != CURSOR_API_KEY_USER && accounts.is_some_and(|listed| !listed.contains(user));
+        let had_none = no_account || target.keys_absent.contains(&user_hash(user));
+        if !had_none || keys.iter().any(|k| k.user == *user) {
+            continue;
+        }
+        let current = vault.get_checked(user).map(|k| k.map(Secret));
+        let in_undo = current.is_ok_and(|now| now.as_ref() == Some(&saved.key));
+        if !in_undo || vault.delete(user).is_err() {
+            log::warn!("restore: the key of [{}] was not deleted", log_id(user));
+        }
+    }
+}
+
 // ---- files, names and versions --------------------------------------------------------------
 
 /// Every file below `dir` a backup holds, relative with `/`: no links, no leftover temp files,
@@ -1124,9 +1285,14 @@ fn clean_version(raw: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_string())
 }
 
-/// The version that last wrote a backup's data, without a pre-release suffix.
+/// The version that last wrote a backup's data.
 fn data_version_of(backup: &Backup) -> Option<Version> {
-    let version = clean_version(backup.data_version.as_deref()?)?;
+    version_in(backup.data_version.as_deref())
+}
+
+/// A version from a manifest, without a pre-release suffix.
+fn version_in(raw: Option<&str>) -> Option<Version> {
+    let version = clean_version(raw?)?;
     version.split(['-', '+']).next()?.parse().ok()
 }
 
@@ -1151,7 +1317,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Try again for a moment while something else has the file open, as `write_file_atomic` does.
-pub(crate) fn retry_busy<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub fn retry_busy<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempt: u64 = 0;
     loop {
         match action() {
@@ -1190,7 +1356,6 @@ mod tests {
     use crate::store::{read_json_untouched, MemoryVault, StoreError, SETTINGS_FILE};
     use crate::updater::hold;
     use serde_json::json;
-    use std::sync::atomic::AtomicBool;
 
     const KEY_A: &str = "oc_sk_000000000000_first-made-up-key";
     const KEY_CURSOR: &str = "key_made-up-cursor-\"quoted\"-key";
@@ -1446,6 +1611,12 @@ mod tests {
         assert_eq!(f.data_files(), before);
         assert_eq!(snapshot(&backup.path.join(DATA_FOLDER)), before);
         assert_eq!(backup.keys, 1, "the Cursor key needs no account list");
+        assert!(backup.accounts_damaged, "the other key is missing");
+        assert_eq!(list(&f.root), [backup], "read back from the manifest");
+
+        // without accounts there is nothing to miss
+        std::fs::remove_file(f.data.join(ACCOUNTS_FILE)).unwrap();
+        assert!(!f.create(Trigger::Manual).accounts_damaged);
     }
 
     #[test]
@@ -1525,6 +1696,47 @@ mod tests {
         assert_eq!(f.ids(), [""; 0]);
     }
 
+    /// Notes whether it was asked for a key, and cancels the backup when it is.
+    struct CancellingVault {
+        cancelled: AtomicBool,
+        asked: AtomicBool,
+    }
+
+    impl KeyVault for CancellingVault {
+        fn get(&self, _: &str) -> Option<String> {
+            self.asked.store(true, Ordering::SeqCst);
+            self.cancelled.store(true, Ordering::SeqCst);
+            None
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), StoreError> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<(), StoreError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_cancelled_backup_is_never_listed_and_leaves_nothing_behind() {
+        let f = Fixture::new("cancelled");
+        // Before the first file, and after the last one: the keys are read once all are copied.
+        for (at_once, asked) in [(true, false), (false, true)] {
+            let vault = CancellingVault {
+                cancelled: AtomicBool::new(at_once),
+                asked: AtomicBool::new(false),
+            };
+            let request = request(Trigger::VersionChange);
+            let made = create_unless(&vault.cancelled, &f.data, &f.root, &vault, &request);
+            assert!(matches!(made, Err(BackupError::Cancelled)), "{made:?}");
+            assert_eq!(vault.asked.load(Ordering::SeqCst), asked);
+            assert_eq!(std::fs::read_dir(&f.root).unwrap().count(), 0);
+        }
+        let request = request(Trigger::VersionChange);
+        let going = AtomicBool::new(false);
+        let made = create_unless(&going, &f.data, &f.root, &f.vault, &request).unwrap();
+        assert_eq!(list(&f.root), [made]);
+    }
+
     #[test]
     fn only_stale_partial_folders_are_cleaned_up() {
         let f = Fixture::new("partials");
@@ -1567,6 +1779,8 @@ mod tests {
         let f = Fixture::new("keys");
         let backup = f.create(Trigger::Manual);
         assert_eq!((backup.keys, backup.keys_unreadable), (2, 0));
+        let manifest = std::fs::read(backup.path.join(MANIFEST_FILE)).unwrap();
+        assert!(!contains(&manifest, b"@x.com"), "it names no account");
         for (name, bytes) in snapshot(&f.root) {
             for key in [KEY_A, KEY_CURSOR, "made-up"] {
                 let wide: Vec<u8> = key.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -1602,6 +1816,103 @@ mod tests {
         assert_eq!(f.vault.get("first@x.com").as_deref(), Some(KEY_A));
         f.restore(&report.undo.id).unwrap();
         assert_eq!(f.vault.get("first@x.com").as_deref(), Some("sk-newer"));
+    }
+
+    #[test]
+    fn a_restore_also_deletes_the_keys_that_state_did_not_have() {
+        let f = Fixture::new("fewer-keys");
+        let first = |f: &Fixture| f.vault.get("first@x.com");
+        let cursor = |f: &Fixture| f.vault.get(CURSOR_API_KEY_USER);
+        let with_keys = f.create(Trigger::Manual);
+        // Neither key, with an account list that is empty, gone, or too damaged to read.
+        for accounts in [Some(&b"[]"[..]), None, Some(b"[{\"email\": \"first@x.com")] {
+            f.vault.delete("first@x.com").unwrap();
+            f.vault.delete(CURSOR_API_KEY_USER).unwrap();
+            match accounts {
+                Some(text) => f.write(ACCOUNTS_FILE, text),
+                None => std::fs::remove_file(f.data.join(ACCOUNTS_FILE)).unwrap(),
+            }
+            let without = f.create(Trigger::Manual);
+            let there = f.restore(&with_keys.id).unwrap();
+            assert_eq!(first(&f).as_deref(), Some(KEY_A));
+            assert_eq!(cursor(&f).as_deref(), Some(KEY_CURSOR));
+
+            let back = f.restore(&there.undo.id).unwrap();
+            assert_eq!((back.keys_restored, back.keys_failed), (0, 0));
+            assert_eq!(
+                (first(&f), cursor(&f)),
+                (None, None),
+                "{accounts:?}: undone"
+            );
+            f.restore(&back.undo.id).unwrap();
+            assert_eq!(first(&f).as_deref(), Some(KEY_A), "and that undone too");
+            assert_eq!(cursor(&f).as_deref(), Some(KEY_CURSOR));
+
+            f.restore(&without.id).unwrap();
+            assert_eq!(cursor(&f), None, "{accounts:?}");
+            // Whether there was a key for an account nobody can name is not known.
+            let known = accounts != Some(b"[{\"email\": \"first@x.com");
+            assert_eq!(first(&f).is_none(), known, "{accounts:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_added_with_its_account_goes_with_it_and_comes_back_with_the_undo() {
+        let f = Fixture::new("later-account");
+        let backup = f.create(Trigger::Manual);
+        f.write(ACCOUNTS_FILE, br#"[{"email":"later@x.com"}]"#);
+        f.vault.set("later@x.com", "sk-later").unwrap();
+        f.vault.set("nokey@x.com", "sk-listed-then").unwrap();
+        let report = f.restore(&backup.id).unwrap();
+        assert_eq!(f.vault.get("later@x.com"), None);
+        // The backup knows that this one had no key, but the undo backup did not look it up.
+        assert!(f.vault.get("nokey@x.com").is_some());
+        f.restore(&report.undo.id).unwrap();
+        assert_eq!(f.vault.get("later@x.com").as_deref(), Some("sk-later"));
+    }
+
+    #[test]
+    fn no_key_is_deleted_when_in_doubt() {
+        let f = Fixture::new("doubt");
+        f.vault.delete(CURSOR_API_KEY_USER).unwrap();
+        let backup = f.create(Trigger::Manual);
+        f.vault.set(CURSOR_API_KEY_USER, KEY_CURSOR).unwrap();
+        let still_there = |why: &str| {
+            let key = f.vault.get(CURSOR_API_KEY_USER);
+            assert_eq!(key.as_deref(), Some(KEY_CURSOR), "{why}");
+        };
+
+        let seal: Seal = |_| None;
+        restore_with(&f.data, &f.root, &f.vault, &backup.id, "2.17.0", seal).unwrap();
+        still_there("the undo backup has no keys");
+
+        f.edit_manifest(&backup, |m| m["keysUnreadable"] = json!(1));
+        f.restore(&backup.id).unwrap();
+        still_there("the backup could not read a key");
+
+        f.edit_manifest(&backup, |m| {
+            let m = m.as_object_mut().unwrap();
+            m.insert("keysUnreadable".into(), json!(0));
+            assert!(m.remove("keysAbsent").is_some());
+            assert!(m.remove("accountsDamaged").is_some());
+        });
+        f.write(SETTINGS_FILE, b"later");
+        f.restore(&backup.id).unwrap();
+        still_there("a backup from before absent keys were noted");
+
+        // Changed right after the undo backup was made.
+        let target = read_manifest(&f.create(Trigger::Manual).path).unwrap();
+        let undo = [SavedKey {
+            user: CURSOR_API_KEY_USER.into(),
+            key: Secret("key_older".into()),
+        }];
+        let target = Manifest {
+            keys_absent: vec![user_hash(CURSOR_API_KEY_USER)],
+            ..target
+        };
+        remove_keys(&f.vault, &target, &[], None, &undo);
+        still_there("the undo backup has another value");
+        assert_eq!(f.data_files()[SETTINGS_FILE], br#"{"theme":"dark"}"#);
     }
 
     #[test]
@@ -2075,6 +2386,134 @@ mod tests {
         assert_eq!(f.ids().len(), KEEP_AUTOMATIC + 3);
     }
 
+    /// Only what the decisions look at. `path` leads nowhere.
+    fn described(id: &str, trigger: Trigger, data: Option<&str>, to: Option<&str>) -> Backup {
+        Backup {
+            id: id.to_string(),
+            path: PathBuf::new(),
+            created: Local::now(),
+            trigger,
+            data_version: data.map(str::to_string),
+            app_version: data.unwrap_or("2.17.0").to_string(),
+            to_version: to.map(str::to_string),
+            files: 1,
+            bytes: 1,
+            keys: 0,
+            keys_unreadable: 0,
+            accounts_damaged: false,
+        }
+    }
+
+    #[test]
+    fn the_way_back_to_every_version_is_kept() {
+        const UPDATE: Trigger = Trigger::BeforeUpdate;
+        const CHANGE: Trigger = Trigger::VersionChange;
+        const UNDO: Trigger = Trigger::BeforeRestore;
+        type Row = (
+            &'static str,
+            Trigger,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        // What, the backups from new to old, and the ids that have to stay.
+        let cases: [(&str, &[Row], &[&str]); 7] = [
+            ("nothing", &[], &[]),
+            (
+                "the newest of each minor version",
+                &[
+                    ("a", UPDATE, Some("2.17.1"), Some("2.17.2")),
+                    ("b", UPDATE, Some("2.17.0"), Some("2.17.1")),
+                    ("c", CHANGE, Some("v2.16.13-beta.1"), Some("2.17.0")),
+                    ("d", UPDATE, Some("2.16.12"), Some("2.16.13")),
+                ],
+                &["a", "c"],
+            ),
+            (
+                "the clock was behind when 3.0.0 came",
+                &[
+                    ("a", UPDATE, Some("3.0.0"), Some("3.0.1")),
+                    ("b", UPDATE, Some("2.17.0"), Some("2.17.1")),
+                    ("c", UPDATE, Some("2.17.0"), Some("2.17.1")),
+                    ("d", UPDATE, Some("2.17.5"), Some("3.0.0")),
+                ],
+                &["a", "b", "d"],
+            ),
+            (
+                "the clock was behind, and the version it moved to is not known",
+                &[
+                    ("a", UPDATE, Some("2.17.0"), Some("2.17.1")),
+                    ("b", CHANGE, Some("2.17.5"), None),
+                ],
+                &["a", "b"],
+            ),
+            (
+                "went back from 3.0.0 and kept its data",
+                &[
+                    ("a", UPDATE, Some("2.17.0"), Some("2.17.1")),
+                    ("b", CHANGE, Some("3.0.0"), Some("2.17.0")),
+                    ("c", UPDATE, Some("2.17.0"), Some("3.0.0")),
+                    ("d", UPDATE, Some("2.17.0"), Some("3.0.0")),
+                    ("e", UPDATE, Some("1.5.0"), Some("2.0.0")),
+                    ("f", UPDATE, Some("1.5.0"), Some("2.0.0")),
+                ],
+                &["a", "b", "c", "e"],
+            ),
+            (
+                "an undo backup is no way back",
+                &[
+                    ("a", UNDO, Some("2.17.0"), None),
+                    ("b", CHANGE, Some("2.17.0"), Some("2.17.1")),
+                    ("c", UNDO, Some("1.0.0"), None),
+                ],
+                &["b"],
+            ),
+            (
+                "no version recorded",
+                &[
+                    ("a", CHANGE, None, Some("2.17.0")),
+                    ("b", CHANGE, Some("latest"), Some("2.17.0")),
+                    ("c", UPDATE, Some("2.17.0"), Some("latest")),
+                ],
+                &["a", "c"],
+            ),
+        ];
+        for (what, rows, expected) in cases {
+            let backups: Vec<Backup> = rows
+                .iter()
+                .map(|(id, trigger, data, to)| described(id, *trigger, *data, *to))
+                .collect();
+            let kept: BTreeSet<&str> = way_back(&backups).into_iter().collect();
+            assert_eq!(kept, expected.iter().copied().collect(), "{what}");
+        }
+
+        // The number of minor versions has a limit; the oldest one here is also the last of 2.x.
+        let versions = (0..20).rev().map(|n| format!("3.{n}.0"));
+        let backups: Vec<Backup> = versions
+            .chain(["2.17.0".to_string()])
+            .map(|v| described(&v, UPDATE, Some(&v), None))
+            .collect();
+        let kept = way_back(&backups);
+        assert_eq!(kept.len(), KEEP_MINORS + 1);
+        assert!(kept.contains("3.8.0") && !kept.contains("3.7.0"));
+        assert!(kept.contains("2.17.0"));
+    }
+
+    #[test]
+    fn the_real_backup_from_before_a_big_release_outlives_ten_newer_ones() {
+        let f = Fixture::new("big-release");
+        let update = Trigger::BeforeUpdate;
+        let real = f.create_at(update, Some("2.17.0"), Some("3.0.0"), minutes_ago(9000));
+        // Went back and kept the data of 3.0.0: from here on it counts as that of 2.17.0.
+        let change = Trigger::VersionChange;
+        f.create_at(change, Some("3.0.0"), Some("2.17.0"), minutes_ago(8000));
+        for i in 0..KEEP_AUTOMATIC as i64 + 2 {
+            f.create_at(update, Some("2.17.0"), Some("2.17.1"), minutes_ago(500 - i));
+        }
+        assert!(f.ids().contains(&real.id));
+        verify(&real).unwrap();
+        assert_eq!(f.ids().len(), KEEP_AUTOMATIC + 2);
+    }
+
     #[test]
     fn a_requested_backup_is_not_pruned_before_the_restart() {
         let f = Fixture::new("requested");
@@ -2167,35 +2606,14 @@ mod tests {
     fn startup_backup_decisions() {
         let f = Fixture::new("startup");
         let now = Local::now();
-        let backup = |trigger, data: Option<&str>, app: &str, to: Option<&str>, minutes| Backup {
-            id: String::new(),
-            path: PathBuf::new(),
-            created: now - TimeDelta::minutes(minutes),
-            trigger,
-            data_version: data.map(str::to_string),
-            app_version: app.to_string(),
-            to_version: to.map(str::to_string),
-            files: 1,
-            bytes: 1,
-            keys: 0,
-            keys_unreadable: 0,
-        };
         let handover = |to, minutes| {
-            [backup(
-                Trigger::BeforeUpdate,
-                Some("2.17.0"),
-                "2.17.0",
-                Some(to),
-                minutes,
-            )]
+            let made = now - TimeDelta::minutes(minutes);
+            [f.create_at(Trigger::BeforeUpdate, Some("2.17.0"), Some(to), made)]
         };
-        let own = [backup(
-            Trigger::VersionChange,
-            Some("2.17.0"),
-            "3.0.0",
-            None,
-            600,
-        )];
+        let own = [Backup {
+            app_version: "3.0.0".into(),
+            ..described("own", Trigger::VersionChange, Some("2.17.0"), None)
+        }];
         let old = Some("2.17.0");
         let same = Some("3.0.0");
         for (what, backups, data_version, expected) in [
@@ -2238,20 +2656,98 @@ mod tests {
                 true,
             ),
         ] {
-            let needed = needs_startup_backup(&f.data, backups, data_version, "3.0.0", now);
+            let needed =
+                needs_startup_backup(&f.data, backups, &f.vault, data_version, "3.0.0", now);
             assert_eq!(needed, expected, "{what}");
         }
 
         // nothing to save
         let empty = Fixture::empty("startup-empty");
-        assert!(!needs_startup_backup(&empty.data, &[], None, "3.0.0", now));
+        let needed = || needs_startup_backup(&empty.data, &[], &empty.vault, None, "3.0.0", now);
+        assert!(!needed());
         empty.write(LAST_VERSION_FILE, b"2.17.0");
         empty.write("settings.json.1.2.tmp", b"half");
         assert!(!has_data(&empty.data));
         assert!(!has_data(&empty.base.join("nowhere")));
         empty.write("sub/file.json", b"{}");
         assert!(has_data(&empty.data));
-        assert!(needs_startup_backup(&empty.data, &[], None, "3.0.0", now));
+        assert!(needed());
+    }
+
+    #[test]
+    fn a_handover_counts_only_while_nothing_changed_since() {
+        type Change = fn(&Fixture);
+        let harmless: [(&str, Change); 2] = [
+            ("nothing", |_| {}),
+            ("only what no backup holds", |f| {
+                f.write(hold::HOLD_FILE, b"{}");
+                f.write("settings.json.1.2.tmp", b"half");
+            }),
+        ];
+        let changes: [(&str, Change); 9] = [
+            ("a file, same length", |f| {
+                f.write(SETTINGS_FILE, br#"{"theme":"dusk"}"#)
+            }),
+            ("a new file", |f| f.write("sub/new.json", b"")),
+            ("a file is gone", |f| {
+                std::fs::remove_file(f.data.join("sub").join("empty.txt")).unwrap()
+            }),
+            ("another account key", |f| {
+                f.vault.set("first@x.com", "sk-newer").unwrap()
+            }),
+            ("a first account key", |f| {
+                f.vault.set("nokey@x.com", "sk-first").unwrap()
+            }),
+            ("another Cursor key", |f| {
+                f.vault.set(CURSOR_API_KEY_USER, "key_newer").unwrap()
+            }),
+            ("the Cursor key is gone", |f| {
+                f.vault.delete(CURSOR_API_KEY_USER).unwrap()
+            }),
+            ("the backup is damaged", |f| {
+                std::fs::remove_file(list(&f.root)[0].path.join(KEYS_FILE)).unwrap()
+            }),
+            ("the backup could not read a key", |f| {
+                f.edit_manifest(&list(&f.root)[0], |m| m["keysUnreadable"] = json!(1))
+            }),
+        ];
+        let rows = (harmless
+            .into_iter()
+            .map(|(what, change)| (what, change, false)))
+        .chain(
+            changes
+                .into_iter()
+                .map(|(what, change)| (what, change, true)),
+        );
+        for (what, change, expected) in rows {
+            let f = Fixture::new("handover");
+            let now = Local::now();
+            let made = now - TimeDelta::minutes(14);
+            f.create_at(Trigger::BeforeUpdate, Some("2.17.0"), Some("3.0.0"), made);
+            change(&f);
+            let old = Some("2.17.0");
+            let needed = needs_startup_backup(&f.data, &list(&f.root), &f.vault, old, "3.0.0", now);
+            assert_eq!(needed, expected, "{what}");
+        }
+
+        // Nobody can say whether the keys are still the same.
+        let f = Fixture::new("handover-vault");
+        let now = Local::now();
+        f.create_at(Trigger::BeforeUpdate, Some("2.17.0"), Some("3.0.0"), now);
+        let vault = BrokenVault {
+            inner: MemoryVault::default(),
+            reads: false,
+            writes: false,
+        };
+        let backups = list(&f.root);
+        assert!(needs_startup_backup(
+            &f.data,
+            &backups,
+            &vault,
+            Some("2.17.0"),
+            "3.0.0",
+            now
+        ));
     }
 
     // -- the request between two starts --

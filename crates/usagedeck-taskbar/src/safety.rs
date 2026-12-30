@@ -15,7 +15,8 @@ use std::fmt;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 use usagedeck_core::backup::{
     self, Backup, BackupError, BackupRequest, RestoreReport, Trigger, LAST_VERSION_FILE,
@@ -146,7 +147,8 @@ pub struct Startup {
     /// This start follows going back to an older version, so it is not a finished update.
     pub went_back: bool,
     /// Whether `last-version.txt` may now name this version. Not in a demo, and not when the
-    /// pause could not be saved: the next start then has to notice the change again.
+    /// pause could not be saved or the file could not be read: the next start then has to look at
+    /// the change again.
     pub record_version: bool,
 }
 
@@ -171,7 +173,7 @@ pub fn run_startup(demo: bool) -> Startup {
 pub fn back_up_before_update(to_version: &str) -> Result<(), String> {
     let (dir, root) = folders().ok_or(NO_FOLDERS)?;
     let to_version = to_version.to_string();
-    with_time_limit(BACKUP_LIMIT, move || {
+    with_time_limit(BACKUP_LIMIT, move |cancelled| {
         let existing = backup::list(&root);
         if let Some(b) = recent_update_backup(&existing, VERSION, &to_version, Local::now()) {
             log::info!("backup {} was already made for this update", b.id);
@@ -184,7 +186,7 @@ pub fn back_up_before_update(to_version: &str) -> Result<(), String> {
             app_version: VERSION,
             to_version: Some(&to_version),
         };
-        backup::create(&dir, &root, &CredentialVault, &request)
+        backup::create_unless(cancelled, &dir, &root, &CredentialVault, &request)
             .map(|b| log::info!("backup {} made before updating to {to_version}", b.id))
             .map_err(|e| describe(&e))
     })?
@@ -203,7 +205,8 @@ pub fn restore_now(lock: &InstanceLock, id: &str) -> Result<RestoreReport, Strin
 
 /// What the startup step reads and does.
 trait Host {
-    fn last_version(&self) -> Option<String>;
+    /// An error when it is recorded but cannot be read right now.
+    fn last_version(&self) -> io::Result<Option<String>>;
     fn record_version(&mut self);
     fn hold(&self) -> Option<UpdateHold>;
     /// `None` clears it. False when it could not be saved.
@@ -255,19 +258,25 @@ fn startup(host: &mut dyn Host, current: &str, demo: bool) -> Startup {
         let _ = host.hold();
         return Startup::default();
     }
-    let previous = host.last_version();
+    let (previous, known) = match host.last_version() {
+        Ok(previous) => (previous, true),
+        Err(e) => {
+            log::warn!("{LAST_VERSION_FILE} cannot be read, so the next start looks again: {e}");
+            (None, false)
+        }
+    };
     let newer = went_back_from(previous.as_deref(), current);
     // First of all, so that a kill at any later point cannot lose the pause.
     let hold_saved = settle_hold(host, newer, current);
     let mut start = Startup {
         notice: None,
         went_back: newer.is_some(),
-        record_version: hold_saved,
+        record_version: hold_saved && known,
     };
 
     if let Some(id) = host.take_restore_request() {
         if let Some(report) = try_restore(host, &id) {
-            if hold_saved {
+            if start.record_version {
                 host.record_version();
             }
             start.notice = Some(restored_text(&report));
@@ -296,7 +305,7 @@ fn startup(host: &mut dyn Host, current: &str, demo: bool) -> Startup {
             Some(offer) => {
                 if host.ask(&downgrade_question(from, current, &offer)) {
                     if let Some(report) = try_restore(host, &offer.id) {
-                        if hold_saved {
+                        if start.record_version {
                             host.record_version();
                         }
                         notices.push(restored_text(&report));
@@ -342,8 +351,10 @@ fn restore_outside_start(
     let report = host.restore(id).map_err(|e| e.to_string())?;
     // A request still waiting would replace what was just put back.
     let _ = host.take_restore_request();
-    let newer = went_back_from(host.last_version().as_deref(), current);
-    if settle_hold(host, newer, current) {
+    let previous = host.last_version();
+    let known = previous.is_ok();
+    let newer = went_back_from(previous.ok().flatten().as_deref(), current);
+    if settle_hold(host, newer, current) && known {
         host.record_version();
     }
     Ok(report)
@@ -501,14 +512,36 @@ fn folders() -> Option<(PathBuf, PathBuf)> {
 
 /// The version in `last-version.txt`, if it names one.
 pub fn read_last_version(data_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(data_dir.join(LAST_VERSION_FILE)).ok()?;
-    let version = text.trim_start_matches('\u{feff}').trim();
-    (!version.is_empty()).then(|| version.to_string())
+    last_version(data_dir).ok().flatten()
 }
 
-/// Write `last-version.txt`.
+/// Like [`read_last_version`], but an error when the file is there and cannot be read: that is not
+/// the same as a version that was never recorded.
+fn last_version(data_dir: &Path) -> io::Result<Option<String>> {
+    let file = data_dir.join(LAST_VERSION_FILE);
+    let text = match backup::retry_busy(|| std::fs::read(&file)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // Anything that is not text names no version either.
+        read => String::from_utf8(read?).unwrap_or_default(),
+    };
+    let version = text.trim_start_matches('\u{feff}').trim();
+    Ok((!version.is_empty()).then(|| version.to_string()))
+}
+
+/// Write `last-version.txt`, also when it is marked read-only: left as it is, it would make every
+/// start look like the first one of this version, and each make a backup.
 pub fn write_last_version(data_dir: &Path, version: &str) -> io::Result<()> {
-    write_file_atomic(&data_dir.join(LAST_VERSION_FILE), version.as_bytes())
+    let file = data_dir.join(LAST_VERSION_FILE);
+    if let Ok(meta) = std::fs::metadata(&file) {
+        let mut permissions = meta.permissions();
+        if permissions.readonly() {
+            // Only the attribute; on Windows this gives nobody any rights.
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(&file, permissions);
+        }
+    }
+    write_file_atomic(&file, version.as_bytes())
 }
 
 fn save_hold(data_dir: &Path, hold: Option<&UpdateHold>) -> io::Result<()> {
@@ -540,21 +573,26 @@ fn last_data_change(dir: &Path) -> Option<SystemTime> {
     Some(newest)
 }
 
-/// Run `work` on its own thread and stop waiting after `limit`. It is then left to finish by
-/// itself: a backup that is still being written is not listed, and never touches the data.
+/// Run `work` on its own thread and stop waiting after `limit`. The flag it is given is then set,
+/// before the caller goes on: a backup must not be finished once the app is changing the data.
 fn with_time_limit<T: Send + 'static>(
     limit: Duration,
-    work: impl FnOnce() -> T + Send + 'static,
+    work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancelled);
     std::thread::Builder::new()
         .name("usagedeck-backup".into())
         .spawn(move || {
-            let _ = tx.send(work());
+            let _ = tx.send(work(&flag));
         })
         .map_err(|e| format!("could not start a thread: {e}"))?;
     rx.recv_timeout(limit).map_err(|e| match e {
-        mpsc::RecvTimeoutError::Timeout => format!("not done after {} s", limit.as_secs()),
+        mpsc::RecvTimeoutError::Timeout => {
+            cancelled.store(true, Ordering::SeqCst);
+            format!("not done after {} s", limit.as_secs())
+        }
         mpsc::RecvTimeoutError::Disconnected => "it crashed".into(),
     })
 }
@@ -572,8 +610,8 @@ impl RealHost {
 }
 
 impl Host for RealHost {
-    fn last_version(&self) -> Option<String> {
-        read_last_version(&self.data_dir)
+    fn last_version(&self) -> io::Result<Option<String>> {
+        last_version(&self.data_dir)
     }
 
     fn record_version(&mut self) {
@@ -609,7 +647,14 @@ impl Host for RealHost {
     }
 
     fn needs_backup(&self, backups: &[Backup], data_version: Option<&str>) -> bool {
-        backup::needs_startup_backup(&self.data_dir, backups, data_version, VERSION, Local::now())
+        let (dir, list) = (self.data_dir.clone(), backups.to_vec());
+        let from = data_version.map(str::to_string);
+        // This can mean reading all data and keys. If that takes too long, a backup is due.
+        let needed = with_time_limit(BACKUP_LIMIT, move |_| {
+            let (vault, now) = (&CredentialVault, Local::now());
+            backup::needs_startup_backup(&dir, &list, vault, from.as_deref(), VERSION, now)
+        });
+        needed.unwrap_or(true)
             && !already_backed_up(
                 backups,
                 data_version,
@@ -626,14 +671,15 @@ impl Host for RealHost {
         let (dir, root) = (self.data_dir.clone(), self.root.clone());
         let data_version = data_version.map(str::to_string);
         let to_version = to_version.map(str::to_string);
-        with_time_limit(BACKUP_LIMIT, move || {
+        with_time_limit(BACKUP_LIMIT, move |cancelled| {
             let request = BackupRequest {
                 trigger: Trigger::VersionChange,
                 data_version: data_version.as_deref(),
                 app_version: VERSION,
                 to_version: to_version.as_deref(),
             };
-            backup::create(&dir, &root, &CredentialVault, &request).map_err(|e| describe(&e))
+            backup::create_unless(cancelled, &dir, &root, &CredentialVault, &request)
+                .map_err(|e| describe(&e))
         })?
     }
 
@@ -764,6 +810,7 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use std::cell::RefCell;
+    use usagedeck_core::store::{KeyVault, StoreError};
 
     const NOW: &str = "2.17.0";
 
@@ -786,6 +833,7 @@ mod tests {
             bytes: 100,
             keys: 1,
             keys_unreadable: 0,
+            accounts_damaged: false,
         }
     }
 
@@ -798,6 +846,8 @@ mod tests {
     /// Records every write and question in order. `last_version` is the file's content.
     struct Fake {
         last_version: Option<String>,
+        /// Whether something else has that file open just now.
+        last_version_locked: bool,
         hold: Option<UpdateHold>,
         hold_can_be_saved: bool,
         request: Option<String>,
@@ -815,6 +865,7 @@ mod tests {
         fn after(previous: Option<&str>) -> Self {
             Self {
                 last_version: previous.map(str::to_string),
+                last_version_locked: false,
                 hold: None,
                 hold_can_be_saved: true,
                 request: None,
@@ -834,8 +885,11 @@ mod tests {
     }
 
     impl Host for Fake {
-        fn last_version(&self) -> Option<String> {
-            self.last_version.clone()
+        fn last_version(&self) -> io::Result<Option<String>> {
+            if self.last_version_locked {
+                return Err(io::Error::from_raw_os_error(32));
+            }
+            Ok(self.last_version.clone())
         }
         fn record_version(&mut self) {
             self.events.push("record version".into());
@@ -1157,6 +1211,34 @@ mod tests {
     }
 
     #[test]
+    fn a_version_that_cannot_be_read_is_not_overwritten_and_noticed_by_the_next_start() {
+        for (request, first) in [
+            (None, "backup of None for Some(\"2.17.0\")"),
+            (Some("wanted".to_string()), "restore wanted"),
+        ] {
+            let mut host = Fake {
+                last_version_locked: true,
+                needs_backup: true,
+                request,
+                ..Fake::after(Some("3.0.0"))
+            };
+            assert!(!host.run().record_version);
+            assert_eq!(host.events, [first]);
+
+            host.last_version_locked = false;
+            assert!(host.run().went_back);
+            assert_eq!(host.hold, held(Some("3.0.0")));
+        }
+
+        let mut host = Fake {
+            last_version_locked: true,
+            ..Fake::after(Some("3.0.0"))
+        };
+        restore_outside_start(&mut host, "wanted", NOW).unwrap();
+        assert_eq!(host.events, ["restore wanted"]);
+    }
+
+    #[test]
     fn failed_keys_are_mentioned_without_saying_whose() {
         let mut host = Fake {
             request: Some("wanted".into()),
@@ -1232,6 +1314,9 @@ mod tests {
         assert_eq!(read_last_version(&dir).as_deref(), Some("3.0.0"));
         std::fs::write(dir.join(LAST_VERSION_FILE), "\n").unwrap();
         assert_eq!(read_last_version(&dir), None);
+        // Not text: as good as never recorded, so it is replaced.
+        std::fs::write(dir.join(LAST_VERSION_FILE), b"\xff\xfe3").unwrap();
+        assert_eq!(last_version(&dir).unwrap(), None);
 
         // The files of this step do not count as changed data; anything else does, at any depth.
         std::fs::write(dir.join(hold::HOLD_FILE), "{}").unwrap();
@@ -1239,6 +1324,39 @@ mod tests {
         std::fs::create_dir(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub").join("a.json"), "{}").unwrap();
         assert!(last_data_change(&dir).unwrap() > SystemTime::UNIX_EPOCH);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_locked_or_read_only_version_file_is_not_mistaken_for_a_missing_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("usagedeck-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(LAST_VERSION_FILE);
+        std::fs::write(&file, "3.0.0").unwrap();
+        let open_alone = || {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).share_mode(0).open(&file).unwrap()
+        };
+
+        let held = open_alone();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        assert_eq!(last_version(&dir).unwrap().as_deref(), Some("3.0.0"));
+        letting_go.join().unwrap();
+
+        let held = open_alone();
+        assert!(last_version(&dir).is_err(), "there, but nobody can say");
+        drop(held);
+
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        write_last_version(&dir, NOW).unwrap();
+        assert_eq!(read_last_version(&dir).as_deref(), Some(NOW));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1324,16 +1442,61 @@ mod tests {
 
     #[test]
     fn slow_or_crashing_work_does_not_hold_up_the_start() {
-        assert_eq!(with_time_limit(Duration::from_secs(10), || 7), Ok(7));
+        assert_eq!(with_time_limit(Duration::from_secs(10), |_| 7), Ok(7));
         let (tx, rx) = mpsc::channel::<()>();
-        let stuck = with_time_limit(Duration::from_millis(30), move || {
+        let stuck = with_time_limit(Duration::from_millis(30), move |_| {
             let _ = rx.recv();
         });
         assert!(stuck.unwrap_err().starts_with("not done after"));
         drop(tx);
         let crashed: Result<(), String> =
-            with_time_limit(Duration::from_secs(10), || panic!("test panic"));
+            with_time_limit(Duration::from_secs(10), |_| panic!("test panic"));
         assert_eq!(crashed, Err("it crashed".into()));
+    }
+
+    /// A credential store that does not answer until it is told to.
+    struct StuckVault(Mutex<mpsc::Receiver<()>>);
+
+    impl KeyVault for StuckVault {
+        fn get(&self, _: &str) -> Option<String> {
+            let _ = lock(&self.0).recv();
+            None
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), StoreError> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<(), StoreError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_backup_nobody_waits_for_any_more_is_not_finished_later() {
+        let base = std::env::temp_dir().join(format!("usagedeck-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, root) = (base.join("data"), base.join("backups"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+
+        let (answer, stuck) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let backups = root.clone();
+        let late = with_time_limit(Duration::from_millis(100), move |cancelled| {
+            let request = BackupRequest {
+                trigger: Trigger::VersionChange,
+                data_version: Some("2.16.13"),
+                app_version: NOW,
+                to_version: Some(NOW),
+            };
+            let vault = StuckVault(Mutex::new(stuck));
+            let made = backup::create_unless(cancelled, &dir, &backups, &vault, &request);
+            let _ = done.send(made.is_err());
+        });
+        assert!(late.is_err());
+        drop(answer);
+        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(true));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

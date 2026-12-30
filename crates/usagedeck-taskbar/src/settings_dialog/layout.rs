@@ -8,10 +8,8 @@ use crate::settings_dialog::theme::{
     calibration_text, format_share_pct, format_snooze_duration, format_usd, format_usd_rate,
     plan_badge_tone, spend_series, BadgeTone, SpendRange,
 };
-use crate::updater::parse_current_version;
 use chrono::{DateTime, Local};
-use std::collections::HashSet;
-use usagedeck_core::backup::{Backup, Trigger};
+use usagedeck_core::backup::{self, Backup, Trigger};
 use usagedeck_core::store::{
     AppSkin, PanelTheme, Settings, TaskbarExhaustedStyle, TaskbarMeterStyle, ThemeMode,
     WidgetProvider,
@@ -1381,21 +1379,28 @@ fn backup_status(input: &LayoutInput<'_>) -> (String, bool) {
     }
     let just_done = matches!(input.backup_run, BackupRun::Done { at_ms }
         if input.now_ms.saturating_sub(*at_ms) < BACKUP_DONE_SHOWN_MS);
-    match input.last_backup.map_or(0, |last| last.keys_unreadable) {
-        0 if just_done => ("Backed up just now".to_string(), false),
-        0 => (
+    match input.last_backup.and_then(missing_keys_text) {
+        Some(missing) => (missing, true),
+        None if just_done => ("Backed up just now".to_string(), false),
+        None => (
             "Settings, accounts, history and keys, on this PC".to_string(),
             false,
         ),
-        n => (missing_keys_text(n), true),
     }
 }
 
-pub fn missing_keys_text(n: usize) -> String {
-    if n == 1 {
-        "1 saved key could not be read and is not in it".to_string()
-    } else {
-        format!("{n} saved keys could not be read and are not in it")
+/// Which keys `backup` lacks, if any. Also used in the middle of a sentence.
+pub fn missing_keys_text(backup: &Backup) -> Option<String> {
+    // Only OpenCode accounts are on the list; how many there were is not known.
+    if backup.accounts_damaged {
+        return Some("OpenCode keys could not be looked up and are not in it".to_string());
+    }
+    match backup.keys_unreadable {
+        0 => None,
+        1 => Some("1 saved key could not be read and is not in it".to_string()),
+        n => Some(format!(
+            "{n} saved keys could not be read and are not in it"
+        )),
     }
 }
 
@@ -1408,19 +1413,13 @@ pub fn backup_time(at: DateTime<Local>) -> String {
 }
 
 /// What the Restore menu lists, newest first: the newest [`RESTORE_MENU_RECENT`] backups, plus the
-/// newest older one of each major version, so the way back from a big release stays in reach
-/// however many backups came after it.
+/// older ones that are kept as the way back to a version.
 pub fn restore_choices(newest_first: &[Backup]) -> Vec<Backup> {
-    let mut majors = HashSet::new();
+    let way_back = backup::way_back(newest_first);
     newest_first
         .iter()
         .enumerate()
-        .filter(|(i, b)| {
-            let version = b.data_version.as_deref().and_then(parse_current_version);
-            let newest_of_major =
-                b.trigger != Trigger::BeforeRestore && majors.insert(version.map(|v| v.major));
-            *i < RESTORE_MENU_RECENT || newest_of_major
-        })
+        .filter(|(i, b)| *i < RESTORE_MENU_RECENT || way_back.contains(b.id.as_str()))
         .map(|(_, b)| b.clone())
         .collect()
 }
@@ -2957,6 +2956,7 @@ mod tests {
             bytes: 1000,
             keys: 1,
             keys_unreadable: 0,
+            accounts_damaged: false,
         }
     }
 
@@ -3096,6 +3096,11 @@ mod tests {
             &show(&last, &BackupRun::Idle, NOW_MS),
             "2 saved keys could not be read and are not in it"
         ));
+        last.accounts_damaged = true;
+        assert!(is_warning(
+            &show(&last, &done, NOW_MS),
+            "OpenCode keys could not be looked up and are not in it"
+        ));
     }
 
     #[test]
@@ -3234,6 +3239,8 @@ mod tests {
             "The process cannot access the file because it is being used by another process."
                 .into(),
         );
+        let mut damaged = last.clone();
+        damaged.accounts_damaged = true;
         for width in [
             MIN_WIN_W_DIP,
             700.0,
@@ -3246,6 +3253,7 @@ mod tests {
                 for (last_backup, update_hold, ready) in [
                     (None, None, None),
                     (Some(&last), Some(&went_back), Some("3.0.0")),
+                    (Some(&damaged), None, None),
                 ] {
                     assert_general_page_fits(&LayoutInput {
                         client_w: width,
@@ -3271,10 +3279,16 @@ mod tests {
             .collect();
         all.push(made(20, Trigger::BeforeRestore, Some("2.17.0")));
         all.push(made(21, Trigger::VersionChange, Some("2.17.0")));
-        all.push(made(22, Trigger::VersionChange, Some("2.16.13")));
+        all.push(Backup {
+            to_version: Some("3.0.0".into()),
+            ..made(22, Trigger::BeforeUpdate, Some("2.17.0"))
+        });
+        all.push(made(23, Trigger::VersionChange, Some("2.17.0")));
+        all.push(made(24, Trigger::VersionChange, Some("2.16.13")));
         let ids: Vec<String> = restore_choices(&all).into_iter().map(|b| b.id).collect();
         let mut expected: Vec<String> = (0..12).map(|i| i.to_string()).collect();
-        expected.push("21".into());
+        // The newest of 2.17, the one right before 3.0.0, and the newest of 2.16.
+        expected.extend(["21", "22", "24"].map(String::from));
         assert_eq!(ids, expected);
         assert_eq!(restore_choices(&all[..3]).len(), 3);
     }

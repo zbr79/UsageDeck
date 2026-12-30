@@ -25,9 +25,9 @@ use crate::autostart;
 use crate::clipboard;
 use crate::safety;
 use layout::{
-    backup_menu_line, backup_time, build_layout, provider_bars, restore_choices, Action, BackupRun,
-    LayoutInput, PageId, SettingsLayout, DEFAULT_WIN_H_DIP, DEFAULT_WIN_W_DIP, INSTALLING_TEXT,
-    MIN_WIN_H_DIP, MIN_WIN_W_DIP,
+    backup_menu_line, build_layout, provider_bars, restore_choices, Action, BackupRun, LayoutInput,
+    PageId, SettingsLayout, DEFAULT_WIN_H_DIP, DEFAULT_WIN_W_DIP, INSTALLING_TEXT, MIN_WIN_H_DIP,
+    MIN_WIN_W_DIP,
 };
 use render::SettingsRenderer;
 use std::cell::RefCell;
@@ -1761,7 +1761,7 @@ fn run_restore_menu(hwnd: HWND, backups: &[Backup]) {
     else {
         return;
     };
-    if modals::confirm_restore(hwnd, &backup_time(backup.created), backup.keys_unreadable) {
+    if modals::confirm_restore(hwnd, backup) {
         if let Err(reason) = safety::restore_and_restart(&backup.id) {
             modals::show_restore_failed(hwnd, &reason);
         }

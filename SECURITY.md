@@ -139,7 +139,8 @@ All in `%APPDATA%\com.usagedeck.app`, protected by your Windows account's file p
 service `UsageDeck`), never in a readable file; backups hold an encrypted copy (see below). Settings
 shows only a masked hint (`oc_sk_…a1b2` / `…a1b2`). Deleting an account deletes its credential, but
 backups made before that still hold the key. UsageDeck writes to Credential Manager only when a key
-was added or changed, and when you restore a backup.
+was added or changed, and when you restore a backup. A restore also deletes the keys the backup did
+not have; they are in the backup made right before it.
 
 Writes are atomic (temp file + `sync_all` + rename) and serialised per file.
 
@@ -153,9 +154,11 @@ them anywhere.
   DPAPI for your Windows user on this PC. Copied to another PC or opened by another user, it cannot
   be read. Sign-ins of other apps (Claude, Codex, Cursor, …) are never in a backup.
 - `manifest.json` lists the files with size and SHA-256, the versions involved, and how many keys
-  there are. It names no key and no account.
-- **Kept:** the 10 newest automatic backups, the newest one of each major version, and every backup
-  you made yourself. Older automatic ones are deleted.
+  there are. It names no key and no account; accounts that had no key are noted as a SHA-256 of their
+  name, so that a restore can tell which keys to delete.
+- **Kept:** the 10 newest automatic backups, the newest one of each major version, the last one from
+  before each move to a higher major version, the newest one of each of the last 12 minor versions,
+  and every backup you made yourself. Older automatic ones are deleted.
 - **Uninstalling keeps them**, even with "Delete settings, logs & saved API keys" ticked. To delete
   them, remove the folder `%LOCALAPPDATA%\UsageDeck Backups` (**Settings → General → Backups → Open
   folder**). If a key must not be used any more, revoke it at the provider: deleting files does not
