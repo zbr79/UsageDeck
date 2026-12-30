@@ -136,10 +136,18 @@ cargo build --release --bin UsageDeck-Setup
 
 ## Releasing
 
-1. Bump `version` under `[workspace.package]` in root `Cargo.toml`.
-2. Merge to `main`.
+Nothing is ever published by a push or a merge. A release reaches every installed copy within
+minutes, because the app updates itself, so it takes a person who starts it on purpose:
 
-The **Release** workflow (`.github/workflows/release.yml`) triggers when `Cargo.toml` changes on
-`main`. If tag `v<version>` does not yet have `UsageDeck-Setup.exe`, it builds release
+1. Bump `version` under `[workspace.package]` in root `Cargo.toml` and merge to `main`.
+2. On GitHub, open **Actions → Release → Run workflow**, keep the branch on `main`, type the exact
+   version (e.g. `2.17.0`), and run it.
+
+The **Release** workflow (`.github/workflows/release.yml`) stops without publishing anything unless
+it runs on `main` and the typed version equals the one in `Cargo.toml`. Its publishing job runs in
+the GitHub environment `release`: add yourself there as a required reviewer (**Settings →
+Environments → release**) to also be asked for an approval click before it builds anything.
+
+If tag `v<version>` does not yet have `UsageDeck-Setup.exe`, the workflow builds release
 `usagedeck.exe`, embeds it into `UsageDeck-Setup.exe`, and publishes GitHub release `v<version>`
 with both `UsageDeck-Setup.exe` and `usagedeck-v<version>-x64.exe`.

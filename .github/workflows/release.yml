@@ -1,7 +1,14 @@
 name: Release
 
-# Publishes release v<version> when root Cargo.toml reaches main with a workspace version
-# that has no complete release yet. Both users and the in-app updater download
+# Publishes release v<version>, and only when a person asks for it: Actions > Release > Run
+# workflow, on main, with the exact version typed in. Nothing here runs on a push or a merge.
+# A published release reaches every installed copy within minutes, because the app updates itself,
+# so bumping the version in Cargo.toml must never be enough to release it.
+#
+# The "release" job runs in the GitHub environment "release". Add required reviewers to it under
+# Settings > Environments to also ask for an approval click before anything is built or published.
+#
+# Both users and the in-app updater download
 # https://github.com/zbr79/UsageDeck/releases/latest/download/UsageDeck-Setup.exe,
 # so that asset name must never change.
 #
@@ -9,34 +16,42 @@ name: Release
 # with release usagedeck.exe embedded inside; it supports /S, /P /UPDATE, /S /UPDATE
 # (compatible with v1.x and v2.x updaters), and /UNINSTALL [/S].
 on:
-  push:
-    branches: [main]
-    paths: [Cargo.toml]
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Type the version to publish, e.g. 2.17.0 (must match Cargo.toml on main)'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build and publish UsageDeck release
-    runs-on: windows-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
+  confirm:
+    name: Check the typed version
+    # Separate from the publishing job, and with a read-only token, so a typo or a wrong branch is
+    # refused before anyone is asked to approve and before anything can be published.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Read workspace version and check existing release
-        id: version
+      - name: Refuse unless this is main and the typed version matches Cargo.toml
+        id: check
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Typed text goes through the environment, never into the script itself.
+          TYPED_VERSION: ${{ inputs.version }}
         run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases are only published from main, but this run is on $GITHUB_REF. Nothing was published."
+            exit 1
+          fi
           version=$(awk '{ sub(/\r$/, "") }
             /^[[:space:]]*\[workspace\.package\][[:space:]]*$/ { in_sec=1; next }
             /^[[:space:]]*\[/ { in_sec=0 }
@@ -48,11 +63,39 @@ jobs:
             }
           ' Cargo.toml)
           if [ -z "$version" ]; then
-            echo "Failed to read [workspace.package] version from Cargo.toml" >&2
+            echo "::error::Could not read the [workspace.package] version from Cargo.toml. Nothing was published."
             exit 1
           fi
-          tag="v$version"
+          if [ "$TYPED_VERSION" != "$version" ]; then
+            # The typed text is not echoed back: a line break in it could start a workflow command.
+            echo "::error::The version you typed is not the one in Cargo.toml on main, which is $version. Nothing was published."
+            exit 1
+          fi
+          echo "Confirmed: v$version from main."
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build and publish UsageDeck release
+    needs: confirm
+    environment: release
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check existing release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.confirm.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # A release that exists without UsageDeck-Setup.exe is repaired by uploading assets below.
           if gh release view "$tag" --json assets --jq '.assets[].name' 2> /dev/null | grep -qx 'UsageDeck-Setup.exe'; then
