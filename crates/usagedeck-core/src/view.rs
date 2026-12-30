@@ -11,6 +11,7 @@ use crate::providers::antigravity::{AntigravitySetupIssue, AntigravityUsage};
 use crate::providers::claude::{ClaudeScopedWindow, ClaudeUsage};
 use crate::providers::claude_resets::{ClaudeResetGroup, ClaudeResetKind, ClaudeResets};
 use crate::providers::codex::CodexUsage;
+use crate::providers::copilot::CopilotUsage;
 use crate::providers::cursor_auth::redact;
 use crate::providers::cursor_diag::{CursorAttempt, DbHow};
 use crate::providers::cursor_usage::{CursorUsage, ModelSpend as CursorModelSpend, OnDemand};
@@ -32,6 +33,7 @@ pub enum ProviderKind {
     Grok,
     OpenCode,
     Antigravity,
+    Copilot,
 }
 
 impl ProviderKind {
@@ -43,6 +45,7 @@ impl ProviderKind {
             Self::Grok => "Grok",
             Self::OpenCode => "OpenCode",
             Self::Antigravity => "Antigravity",
+            Self::Copilot => "Copilot",
         }
     }
 
@@ -54,6 +57,7 @@ impl ProviderKind {
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
             Self::Antigravity => "antigravity",
+            Self::Copilot => "copilot",
         }
     }
 
@@ -72,6 +76,7 @@ impl ProviderKind {
             WidgetProvider::Grok => Self::Grok,
             WidgetProvider::Opencode => Self::OpenCode,
             WidgetProvider::Antigravity => Self::Antigravity,
+            WidgetProvider::Copilot => Self::Copilot,
         }
     }
 
@@ -83,6 +88,7 @@ impl ProviderKind {
             Self::Grok => WidgetProvider::Grok,
             Self::OpenCode => WidgetProvider::Opencode,
             Self::Antigravity => WidgetProvider::Antigravity,
+            Self::Copilot => WidgetProvider::Copilot,
         }
     }
 }
@@ -308,6 +314,8 @@ pub struct SettingsSnapshot {
     pub opencode: Vec<SettingsAccountRow>,
     pub antigravity: Vec<SettingsAccountRow>,
     #[serde(default)]
+    pub copilot: Vec<SettingsAccountRow>,
+    #[serde(default)]
     pub antigravity_setup_issue: Option<AntigravitySetupIssue>,
     pub pace: SettingsPaceData,
     /// `(label, value, is_bad)` rows for Settings -> Cursor -> Diagnostics.
@@ -419,7 +427,7 @@ fn bar_window_ms(key: &str) -> Option<i64> {
     match key {
         "fiveHour" | "rolling" => Some(5 * 3_600_000),
         "weekly" | "scoped" => Some(7 * 86_400_000),
-        "monthly" | "firstParty" | "api" => Some(30 * 86_400_000),
+        "monthly" | "chat" | "firstParty" | "api" => Some(30 * 86_400_000),
         _ => None,
     }
 }
@@ -964,6 +972,7 @@ fn is_provider_enabled(settings: &Settings, wp: WidgetProvider) -> bool {
         WidgetProvider::Grok => settings.grok_enabled,
         WidgetProvider::Opencode => settings.opencode_enabled,
         WidgetProvider::Antigravity => settings.antigravity_enabled,
+        WidgetProvider::Copilot => settings.copilot_enabled,
     }
 }
 
@@ -1000,7 +1009,15 @@ pub async fn poll_snapshot(core: &Core) -> TaskbarSnapshot {
     let settings = core.store.get_settings();
     let now_ms = claude_logs::now_ms();
 
-    let (claude_rows, cursor_resp, codex_rows, grok_rows, opencode_rows, antigravity_rows) = tokio::join!(
+    let (
+        claude_rows,
+        cursor_resp,
+        codex_rows,
+        grok_rows,
+        opencode_rows,
+        antigravity_rows,
+        copilot_rows,
+    ) = tokio::join!(
         async {
             if settings.claude_enabled {
                 crate::providers::claude::accounts(core).await
@@ -1039,6 +1056,13 @@ pub async fn poll_snapshot(core: &Core) -> TaskbarSnapshot {
         async {
             if settings.antigravity_enabled {
                 crate::providers::antigravity::accounts(core).await
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if settings.copilot_enabled {
+                crate::providers::copilot::accounts(core).await
             } else {
                 Vec::new()
             }
@@ -1108,6 +1132,7 @@ pub async fn poll_snapshot(core: &Core) -> TaskbarSnapshot {
                 now_ms,
                 crate::providers::antigravity::setup_issue(),
             ),
+            WidgetProvider::Copilot => build_copilot_items(&copilot_rows, &settings, now_ms),
         };
         items.extend(built);
         snoozed_count += hidden_count;
@@ -1786,6 +1811,120 @@ fn build_codex_items(
 
     (
         finalize_tracked_items(ProviderKind::Codex, settings, pending),
+        snoozed,
+    )
+}
+
+/// One monthly bar per Copilot allowance that can run out.
+fn copilot_bars(u: &CopilotUsage, now_ms: i64, dimmed: bool) -> Vec<BarView> {
+    [
+        ("monthly", "Monthly", &u.premium),
+        ("chat", "Chat", &u.chat),
+    ]
+    .into_iter()
+    .filter_map(|(key, label, quota)| {
+        let percent = Some(quota.as_ref()?.used_percent);
+        let resets_at = u.reset_at.clone();
+        Some(BarView::new(key, label, percent, resets_at, now_ms, dimmed))
+    })
+    .collect()
+}
+
+fn build_copilot_items(
+    rows: &[Value],
+    settings: &Settings,
+    now_ms: i64,
+) -> (Vec<ProviderItem>, usize) {
+    let hidden = hidden_bars_for(settings, ProviderKind::Copilot);
+    let mut pending = Vec::new();
+    let mut snoozed = 0usize;
+
+    for row in rows {
+        if !row.get("active").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let id = row.get("id").and_then(Value::as_str).unwrap_or("copilot");
+        if is_disabled(settings, ProviderKind::Copilot, id)
+            || is_unsubscribed_effective(settings, ProviderKind::Copilot, id, now_ms)
+        {
+            continue;
+        }
+        let auth_expired = is_auth_expired(row);
+        let usage: Option<CopilotUsage> = row
+            .get("usage")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let Some(u) = usage else { continue };
+        let raw_bars = copilot_bars(&u, now_ms, auth_expired);
+        // A plan without a monthly limit has nothing to show on the taskbar.
+        if raw_bars.is_empty() {
+            continue;
+        }
+        let flyout_bars = filter_hidden_bars(raw_bars, &hidden);
+        // A full bar stops nothing while requests past the allowance go on as extra usage.
+        let exhausted = flyout_bars.iter().any(|bar| {
+            let quota = if bar.key == "chat" {
+                &u.chat
+            } else {
+                &u.premium
+            };
+            bar.severity == BarSeverity::Danger
+                && !quota.as_ref().is_some_and(|q| q.overage_permitted)
+        });
+        if is_snoozed(settings, ProviderKind::Copilot, id, exhausted, now_ms) {
+            snoozed += 1;
+            continue;
+        }
+        let login = row
+            .get("label")
+            .and_then(Value::as_str)
+            .or(u.login.as_deref())
+            .map(str::to_string);
+
+        let mut hover_details = Vec::new();
+        let premium_label = if u.billed_in_credits {
+            "Credits"
+        } else {
+            "Premium requests"
+        };
+        for (label, quota) in [(premium_label, &u.premium), ("Chat requests", &u.chat)] {
+            let Some(quota) = quota else { continue };
+            if let (Some(used), Some(included)) = (quota.used, quota.included) {
+                hover_details.push((label.to_string(), format!("{used:.0} / {included:.0}")));
+            }
+            if quota.overage_count > 0.0 {
+                hover_details.push(("Extra usage".into(), format!("{:.0}", quota.overage_count)));
+            }
+        }
+        if let Some(plan) = &u.plan {
+            hover_details.push(("Plan".to_string(), capitalize(plan)));
+        }
+        if let Some(login) = login.as_deref().filter(|l| !l.is_empty()) {
+            hover_details.push(("Account".to_string(), login.to_string()));
+        }
+
+        pending.push(PendingItem {
+            account_id: id.to_string(),
+            display_email: login,
+            taskbar_bars: pick_taskbar_bars(&flyout_bars),
+            hover_bars: non_empty_hover_bars(flyout_bars.clone()),
+            hover_details,
+            resets_badge: None,
+            exhausted_until_ms: compute_exhausted_until_ms(exhausted, &flyout_bars, now_ms),
+            spend_rate_text: None,
+            spend_rate_severity: BarSeverity::Muted,
+            reset_short: flyout_bars.first().and_then(|b| b.reset_short.clone()),
+            flyout_bars,
+            subtitle: auth_expired.then(|| "re-auth".to_string()),
+            auth_expired,
+            stale: row.get("stale").and_then(Value::as_bool).unwrap_or(false),
+            exhausted,
+            can_open_cursor: false,
+            antigravity_setup_issue: None,
+        });
+    }
+
+    (
+        finalize_tracked_items(ProviderKind::Copilot, settings, pending),
         snoozed,
     )
 }
@@ -2789,6 +2928,77 @@ fn build_settings_claude_rows(
     out
 }
 
+fn build_settings_copilot_rows(
+    rows: &[Value],
+    settings: &Settings,
+    now_ms: i64,
+) -> Vec<SettingsAccountRow> {
+    let hidden_bars = hidden_bars_for(settings, ProviderKind::Copilot);
+    let mut out: Vec<SettingsAccountRow> = rows
+        .iter()
+        .map(|row| {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("copilot")
+                .to_string();
+            let raw_active = row.get("active").and_then(Value::as_bool).unwrap_or(false);
+            let auth_expired = is_auth_expired(row);
+            let status =
+                resolve_subscription_status(settings, ProviderKind::Copilot, &id, None, now_ms);
+            let usage: Option<CopilotUsage> = row
+                .get("usage")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let label = row
+                .get("label")
+                .and_then(Value::as_str)
+                .or_else(|| usage.as_ref().and_then(|u| u.login.as_deref()))
+                .unwrap_or(&id)
+                .to_string();
+            let bars = usage.as_ref().map_or_else(Vec::new, |u| {
+                copilot_bars(u, now_ms, auth_expired || status.unsubscribed)
+            });
+            let note = match &usage {
+                None => Some("Not signed in or unavailable"),
+                Some(_) if bars.is_empty() => Some("This plan has no monthly limit to show"),
+                Some(_) => None,
+            };
+            let plan = if status.unsubscribed {
+                Some("Unsubscribed".to_string())
+            } else {
+                usage
+                    .as_ref()
+                    .and_then(|u| u.plan.as_deref())
+                    .map(capitalize)
+            };
+
+            SettingsAccountRow {
+                provider: ProviderKind::Copilot,
+                label,
+                nickname: lookup_display_name(settings, &format!("copilot:{id}")),
+                active: raw_active && !status.unsubscribed,
+                hidden: is_disabled(settings, ProviderKind::Copilot, &id),
+                lapsed: status.unsubscribed,
+                auth_expired,
+                stale: row.get("stale").and_then(Value::as_bool).unwrap_or(false),
+                plan,
+                warning: tracked_warning(row, raw_active),
+                bars: filter_hidden_bars(bars, &hidden_bars),
+                extra_text: None,
+                note: note.map(str::to_string),
+                cached_at: row.get("cachedAt").and_then(Value::as_i64),
+                unsubscribed: status.unsubscribed,
+                subscription_ends_at: status.ends_at,
+                subscription_ends_label: status.ends_label,
+                subscription_ends_soon: status.ends_soon,
+                id,
+            }
+        })
+        .collect();
+    out.sort_by_key(|r| r.unsubscribed);
+    out
+}
+
 fn build_settings_codex_rows(
     rows: &[Value],
     settings: &Settings,
@@ -3683,6 +3893,7 @@ fn build_diagnostics_text(
         provider_line("Grok", "grok", settings.grok_enabled),
         provider_line("OpenCode", "opencode", settings.opencode_enabled),
         provider_line("Antigravity", "antigravity", settings.antigravity_enabled),
+        provider_line("Copilot", "copilot", settings.copilot_enabled),
     ]
     .join("\n");
 
@@ -3823,6 +4034,11 @@ pub fn cached_settings_snapshot(
     let grok_rows = cached_tracked_rows(data_dir, cache_root, "grok", "grokbot");
     let opencode_rows = cached_opencode_rows(data_dir, cache_root);
     let antigravity_rows = cached_tracked_rows(data_dir, cache_root, "antigravity", "antigravity");
+    let copilot_rows = if settings.copilot_enabled {
+        cached_tracked_rows(data_dir, cache_root, "copilot", "copilot")
+    } else {
+        Vec::new()
+    };
 
     let attempt = crate::providers::cursor::last_attempt();
     let diag_rows = attempt
@@ -3852,6 +4068,7 @@ pub fn cached_settings_snapshot(
             now_ms,
             ag_issue,
         ),
+        copilot: build_settings_copilot_rows(&copilot_rows, &settings, now_ms),
         antigravity_setup_issue: ag_issue,
         settings,
         pace: SettingsPaceData::default(),
@@ -3868,7 +4085,7 @@ pub async fn poll_settings_snapshot(core: &Core) -> SettingsSnapshot {
     let per_provider_timeout = std::time::Duration::from_secs(8);
     let data_dir = core.store.dir().to_path_buf();
 
-    let (claude_res, cursor_res, codex_res, grok_res, opencode_res, antigravity_res) = tokio::join!(
+    let (claude_res, cursor_res, codex_res, grok_res, opencode_res, antigravity_res, copilot_res) = tokio::join!(
         tokio::time::timeout(
             per_provider_timeout,
             crate::providers::claude::accounts(core)
@@ -3890,6 +4107,14 @@ pub async fn poll_settings_snapshot(core: &Core) -> SettingsSnapshot {
             std::time::Duration::from_secs(20),
             crate::providers::antigravity::accounts(core),
         ),
+        // The one provider that is opt-in: while it is off, its sign-in is not read here either.
+        tokio::time::timeout(per_provider_timeout, async {
+            if settings.copilot_enabled {
+                crate::providers::copilot::accounts(core).await
+            } else {
+                Vec::new()
+            }
+        }),
     );
 
     let need_fallback = claude_res.is_err()
@@ -3897,7 +4122,8 @@ pub async fn poll_settings_snapshot(core: &Core) -> SettingsSnapshot {
         || codex_res.is_err()
         || grok_res.is_err()
         || opencode_res.is_err()
-        || antigravity_res.is_err();
+        || antigravity_res.is_err()
+        || copilot_res.is_err();
     let cache_val = need_fallback
         .then(|| crate::store::read_json(&data_dir.join(crate::store::USAGE_CACHE_FILE)))
         .flatten();
@@ -3919,6 +4145,8 @@ pub async fn poll_settings_snapshot(core: &Core) -> SettingsSnapshot {
     let antigravity_rows = antigravity_res.unwrap_or_else(|_| {
         cached_tracked_rows(&data_dir, cache_root, "antigravity", "antigravity")
     });
+    let copilot_rows = copilot_res
+        .unwrap_or_else(|_| cached_tracked_rows(&data_dir, cache_root, "copilot", "copilot"));
 
     let spend = core.spend.spend(now_ms);
     let spend_report = spend.report();
@@ -3996,6 +4224,7 @@ pub async fn poll_settings_snapshot(core: &Core) -> SettingsSnapshot {
     let ag_issue = crate::providers::antigravity::setup_issue();
     let antigravity =
         build_settings_antigravity_rows(&antigravity_rows, &settings, now_ms, ag_issue);
+    let copilot = build_settings_copilot_rows(&copilot_rows, &settings, now_ms);
 
     SettingsSnapshot {
         settings,
@@ -4005,6 +4234,7 @@ pub async fn poll_settings_snapshot(core: &Core) -> SettingsSnapshot {
         grok,
         opencode,
         antigravity,
+        copilot,
         antigravity_setup_issue: ag_issue,
         pace,
         cursor_diag_rows: diag_rows,
@@ -4804,6 +5034,81 @@ mod tests {
             collect_recovered_snoozes(&settings, &items, NOW + 3_600_000 - 120_000);
         assert_eq!(keys_near, vec!["Codex:User@OpenAI.com".to_string()]);
         assert!(early_near.is_empty());
+    }
+
+    fn copilot_row(usage: Value) -> Value {
+        json!({ "id": "octo", "label": "Octo", "active": true, "stale": false, "usage": usage })
+    }
+
+    #[test]
+    fn copilot_card_and_settings_row_show_the_monthly_allowance() {
+        let rows = [copilot_row(json!({
+            "login": "Octo",
+            "plan": "Pro+",
+            "premium": { "usedPercent": 27.5, "used": 412.5, "included": 1500.0 },
+            "resetAt": iso_in(9 * 24 * 60),
+        }))];
+        let (items, _) = build_copilot_items(&rows, &Settings::default(), NOW);
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.title, "Copilot");
+        assert_eq!(item.taskbar_bars.len(), 1);
+        assert_eq!(item.taskbar_bars[0].label, "Monthly");
+        assert_eq!(item.taskbar_bars[0].percent, Some(27.5));
+        assert!(!item.exhausted);
+        let detail = |name: &str| {
+            let found = item.hover_details.iter().find(|(n, _)| n == name);
+            found.map(|(_, v)| v.as_str())
+        };
+        assert_eq!(detail("Premium requests"), Some("412 / 1500"));
+        assert_eq!(detail("Plan"), Some("Pro+"));
+
+        let settings_rows = build_settings_copilot_rows(&rows, &Settings::default(), NOW);
+        assert_eq!(settings_rows[0].label, "Octo");
+        assert_eq!(settings_rows[0].plan.as_deref(), Some("Pro+"));
+        assert_eq!(settings_rows[0].bars.len(), 1);
+        assert_eq!(settings_rows[0].note, None);
+    }
+
+    #[test]
+    fn copilot_is_only_exhausted_when_requests_stop() {
+        let full = |overage: bool| {
+            let rows = [copilot_row(json!({
+                "premium": { "usedPercent": 100.0, "overagePermitted": overage },
+                "resetAt": iso_in(60),
+            }))];
+            build_copilot_items(&rows, &Settings::default(), NOW).0[0].exhausted
+        };
+        assert!(full(false));
+        assert!(!full(true));
+
+        // a used-up bar the user hid does not mark the card
+        let rows = [copilot_row(json!({
+            "premium": { "usedPercent": 20.0 },
+            "chat": { "usedPercent": 100.0 },
+        }))];
+        let hide_chat = Settings {
+            hidden_bars: [(WidgetProvider::Copilot, vec!["chat".to_string()])].into(),
+            ..Settings::default()
+        };
+        assert!(build_copilot_items(&rows, &Settings::default(), NOW).0[0].exhausted);
+        assert!(!build_copilot_items(&rows, &hide_chat, NOW).0[0].exhausted);
+    }
+
+    #[test]
+    fn copilot_plan_without_limits_stays_off_the_taskbar_but_explains_itself() {
+        let rows = [copilot_row(json!({ "login": "Octo", "plan": "Business" }))];
+        assert!(build_copilot_items(&rows, &Settings::default(), NOW)
+            .0
+            .is_empty());
+        let row = &build_settings_copilot_rows(&rows, &Settings::default(), NOW)[0];
+        assert!(row.note.as_deref().unwrap().contains("no monthly limit"));
+    }
+
+    #[test]
+    fn copilot_sign_in_status_is_reported_as_disabled_by_default() {
+        let text = build_diagnostics_text("0", "Windows", NOW, &Settings::default(), None, "");
+        assert!(text.contains("Copilot: disabled in Settings"));
     }
 
     #[test]

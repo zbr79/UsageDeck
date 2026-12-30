@@ -136,6 +136,7 @@ impl IconAtlas {
             ProviderKind::Grok => self.grok.as_ref(),
             ProviderKind::OpenCode => self.opencode.as_ref(),
             ProviderKind::Antigravity => self.antigravity.as_ref(),
+            ProviderKind::Copilot => None, // drawn as a glyph badge
         };
         match icon {
             Some(decoded) => draw_decoded(rt, decoded, rect),

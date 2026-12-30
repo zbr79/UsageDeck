@@ -51,6 +51,7 @@ pub fn web_dashboard_url(provider: ProviderKind) -> &'static str {
         ProviderKind::Grok => "https://grok.com",
         ProviderKind::OpenCode => "https://opencode.ai",
         ProviderKind::Antigravity => "https://antigravity.google",
+        ProviderKind::Copilot => "https://github.com/settings/copilot",
     }
 }
 
@@ -64,6 +65,8 @@ pub fn app_exe_names(provider: ProviderKind) -> &'static [&'static str] {
         ProviderKind::Grok => &["grok bot.exe", "grokbot.exe", "grok.exe"],
         ProviderKind::OpenCode => &["opencode.exe", "opencode-desktop.exe"],
         ProviderKind::Antigravity => &["antigravity.exe", "antigravity ide.exe"],
+        // Copilot lives inside editors and the terminal: it has no window of its own to open.
+        ProviderKind::Copilot => &[],
     }
 }
 
@@ -458,6 +461,7 @@ pub fn provider_exe_candidates(
                 }
             }
         }
+        ProviderKind::Copilot => {}
         ProviderKind::Cursor => unreachable!("handled above"),
     }
 
@@ -725,6 +729,7 @@ mod tests {
         }
         // Codex desktop app on Windows runs as ChatGPT.exe (OpenAI.Codex MSIX package).
         assert!(app_exe_names(ProviderKind::Codex).contains(&"chatgpt.exe"));
+        assert!(web_dashboard_url(ProviderKind::Copilot).starts_with("https://github.com/"));
         assert!(msix_package_prefixes(ProviderKind::Codex).contains(&"OpenAI.Codex_"));
         assert!(msix_package_prefixes(ProviderKind::Claude).contains(&"Claude_"));
     }

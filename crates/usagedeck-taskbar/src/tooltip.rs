@@ -474,6 +474,15 @@ fn provider_badge_style(
                 rgba(29, 78, 216, 1.0)
             },
         ),
+        ProviderKind::Copilot => (
+            "C",
+            rgba(139, 148, 158, if dark { 0.28 } else { 0.24 }),
+            if dark {
+                rgba(230, 237, 243, 1.0)
+            } else {
+                rgba(31, 35, 40, 1.0)
+            },
+        ),
     }
 }
 
@@ -482,6 +491,7 @@ fn friendly_bar_label(label: &str) -> &str {
         "5h" | "Rolling" => "5-hour",
         "Weekly" => "Weekly",
         "Monthly" => "Monthly",
+        "Chat" => "Monthly chat",
         "1P" => "Cursor models",
         "API" => "API models",
         other => other,

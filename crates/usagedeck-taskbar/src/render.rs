@@ -12,7 +12,7 @@ use crate::layout::{
     WIDE_ICON_GAP_DIP, WIDE_PAD_X_DIP, WIDE_RATE_ICON_COL_DIP,
 };
 use crate::taskbar::TaskbarTheme;
-use usagedeck_core::store::{TaskbarExhaustedStyle, TaskbarMeterStyle};
+use usagedeck_core::store::{AppSkin, TaskbarExhaustedStyle, TaskbarMeterStyle};
 use usagedeck_core::sysmon::SystemSnapshot;
 use usagedeck_core::view::{
     parse_iso_ms, BarSeverity, BarView, ProviderItem, ProviderKind, TaskbarSnapshot,
@@ -249,6 +249,132 @@ fn palette(theme: TaskbarTheme) -> Palette {
     }
 }
 
+/// Severity of one CPU / Memory row in the System pill.
+fn system_severity(pct: f64) -> BarSeverity {
+    if pct >= 90.0 {
+        BarSeverity::Danger
+    } else if pct >= 70.0 {
+        BarSeverity::Warn
+    } else {
+        BarSeverity::Ok
+    }
+}
+
+/// Everything that decides what the taskbar strip looks like for one frame.
+#[derive(Clone, Copy)]
+pub struct StripView<'a> {
+    pub origin: (i32, i32),
+    pub dpi: u32,
+    pub theme: TaskbarTheme,
+    pub snapshot: &'a TaskbarSnapshot,
+    pub layout: &'a StripLayout,
+    pub hovered: bool,
+    pub hovered_pill: Option<usize>,
+    pub hovered_icon_pill: Option<usize>,
+    pub hovered_system: bool,
+    pub forced_contrast_backdrop: bool,
+    pub update_flash: Option<UpdateFlashFrame>,
+    pub drag_state: Option<(usize, usize)>,
+    pub strip_alpha: u8,
+    pub collapsing_pill: Option<(usize, f32)>,
+    /// Clock the reset countdowns are drawn against (see [`strip_clock_ms`]).
+    pub now_ms: i64,
+}
+
+/// The clock for the strip's countdowns: frozen at the snapshot's own time in `--demo` mode.
+pub fn strip_clock_ms(snapshot: &TaskbarSnapshot) -> i64 {
+    if snapshot.is_demo {
+        return snapshot.updated_at_ms;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(snapshot.updated_at_ms, |d| d.as_millis() as i64)
+}
+
+/// Owned record of a painted [`StripView`], so the 300 ms sync tick can skip the Direct2D redraw
+/// while the strip would come out the same.
+///
+/// The clock and the CPU / Memory readings change on every tick without changing the picture, so
+/// they are kept as drawn: the countdown texts, and whole percents with their severity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StripFrame {
+    origin: (i32, i32),
+    dpi: u32,
+    theme: TaskbarTheme,
+    app_skin: AppSkin,
+    meter_style: TaskbarMeterStyle,
+    exhausted_style: TaskbarExhaustedStyle,
+    items: Vec<ProviderItem>,
+    countdowns: Vec<Option<String>>,
+    system: Option<[(i64, BarSeverity); 2]>,
+    layout: StripLayout,
+    hovered: bool,
+    hovered_pill: Option<usize>,
+    hovered_icon_pill: Option<usize>,
+    hovered_system: bool,
+    forced_contrast_backdrop: bool,
+    update_flash: Option<UpdateFlashFrame>,
+    drag_state: Option<(usize, usize)>,
+    strip_alpha: u8,
+    collapsing_pill: Option<(usize, f32)>,
+}
+
+impl StripFrame {
+    pub fn of(view: &StripView<'_>) -> Self {
+        // Destructured in full so a new `StripView` field cannot be left out of the comparison.
+        let &StripView {
+            origin,
+            dpi,
+            theme,
+            snapshot,
+            layout,
+            hovered,
+            hovered_pill,
+            hovered_icon_pill,
+            hovered_system,
+            forced_contrast_backdrop,
+            update_flash,
+            drag_state,
+            strip_alpha,
+            collapsing_pill,
+            now_ms,
+        } = view;
+        let row = |pct: f64| {
+            let pct = pct.clamp(0.0, 100.0);
+            (pct.round() as i64, system_severity(pct))
+        };
+        Self {
+            origin,
+            dpi,
+            theme,
+            app_skin: snapshot.app_skin,
+            meter_style: snapshot.taskbar_meter_style,
+            exhausted_style: snapshot.taskbar_exhausted_style,
+            items: snapshot.items.clone(),
+            countdowns: snapshot
+                .items
+                .iter()
+                .flat_map(|item| &item.taskbar_bars)
+                .map(|bar| format_meter_time(TaskbarMeterStyle::ClockBelow, bar, now_ms))
+                .collect(),
+            system: snapshot
+                .system
+                .as_ref()
+                .map(|s| [row(s.cpu_percent), row(s.memory_percent)]),
+            layout: layout.clone(),
+            hovered,
+            hovered_pill,
+            hovered_icon_pill,
+            hovered_system,
+            forced_contrast_backdrop,
+            update_flash,
+            drag_state,
+            strip_alpha,
+            collapsing_pill,
+        }
+    }
+}
+
 /// Compact single-letter window tag used across all providers (`R` for every rolling/5h window,
 /// `W` for Weekly, `M` for Monthly).
 fn meter_window_tag(label: &str) -> &str {
@@ -360,6 +486,15 @@ fn provider_badge_style(
                 rgba(147, 197, 253, 1.0)
             } else {
                 rgba(29, 78, 216, 1.0)
+            },
+        ),
+        ProviderKind::Copilot => (
+            "C",
+            rgba(139, 148, 158, if dark { 0.28 } else { 0.24 }),
+            if dark {
+                rgba(230, 237, 243, 1.0)
+            } else {
+                rgba(31, 35, 40, 1.0)
             },
         ),
     }
@@ -892,26 +1027,24 @@ impl Renderer {
     /// background), pills render a subtle high-contrast plate at rest.
     /// `strip_alpha` controls overall strip opacity for smooth show/hide fades, and
     /// `collapsing_pill` (`Some((item_index, keep_frac))`) smoothly fades and clips a hiding pill.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_strip(
-        &self,
-        hwnd: HWND,
-        x: i32,
-        y: i32,
-        dpi: u32,
-        theme: TaskbarTheme,
-        snapshot: &TaskbarSnapshot,
-        layout: &StripLayout,
-        hovered: bool,
-        hovered_pill: Option<usize>,
-        hovered_icon_pill: Option<usize>,
-        hovered_system: bool,
-        forced_contrast_backdrop: bool,
-        update_flash: Option<UpdateFlashFrame>,
-        drag_state: Option<(usize, usize)>,
-        strip_alpha: u8,
-        collapsing_pill: Option<(usize, f32)>,
-    ) -> Result<()> {
+    pub fn render_strip(&self, hwnd: HWND, view: &StripView<'_>) -> Result<()> {
+        let &StripView {
+            origin: (x, y),
+            dpi,
+            theme,
+            snapshot,
+            layout,
+            hovered,
+            hovered_pill,
+            hovered_icon_pill,
+            hovered_system,
+            forced_contrast_backdrop,
+            update_flash,
+            drag_state,
+            strip_alpha,
+            collapsing_pill,
+            now_ms,
+        } = view;
         let scale = dpi as f32 / 96.0;
         let width_px = (layout.width_dip * scale).ceil() as i32;
         let height_px = (layout.height_dip * scale).ceil() as i32;
@@ -1024,13 +1157,6 @@ impl Renderer {
                                 let icon_hovered = drag_state.is_none()
                                     && collapse_keep.is_none()
                                     && hovered_icon_pill == Some(slot.item_index);
-                                let meter_now_ms = if snapshot.is_demo {
-                                    snapshot.updated_at_ms
-                                } else {
-                                    std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map_or(snapshot.updated_at_ms, |d| d.as_millis() as i64)
-                                };
                                 if let Some(keep) = collapse_keep {
                                     // Smoothly clip to the shrinking slot rect and fade opacity to 0.
                                     let clip_rect = to_d2d_rect(slot.rect);
@@ -1058,7 +1184,7 @@ impl Renderer {
                                             forced_contrast_backdrop,
                                             snapshot.taskbar_meter_style,
                                             snapshot.taskbar_exhausted_style,
-                                            meter_now_ms,
+                                            now_ms,
                                         );
                                         rt.PopLayer();
                                         r
@@ -1076,7 +1202,7 @@ impl Renderer {
                                         forced_contrast_backdrop,
                                         snapshot.taskbar_meter_style,
                                         snapshot.taskbar_exhausted_style,
-                                        meter_now_ms,
+                                        now_ms,
                                     )?;
                                 }
                                 if is_dragged {
@@ -1217,19 +1343,9 @@ impl Renderer {
     ) -> Result<()> {
         self.draw_slot_plate(rt, r, pal, theme, hovered, forced_contrast_backdrop)?;
 
-        let severity_for = |pct: f64| -> BarSeverity {
-            if pct >= 90.0 {
-                BarSeverity::Danger
-            } else if pct >= 70.0 {
-                BarSeverity::Warn
-            } else {
-                BarSeverity::Ok
-            }
-        };
-
         let draw_row = |tag: &str, pct: f64, row_y: f32| -> Result<()> {
             let clamped = pct.clamp(0.0, 100.0);
-            let sev = severity_for(clamped);
+            let sev = system_severity(clamped);
             let pad_x = 5.0;
             let tag_w = 23.0;
             let pct_w = 25.0;
@@ -2677,5 +2793,73 @@ mod tests {
         assert_eq!(meter_window_tag("Weekly"), "W");
         assert_eq!(meter_window_tag("Monthly"), "M");
         assert_eq!(meter_window_tag("Fable"), "Fab");
+    }
+
+    /// Whether the strip would be redrawn between two ticks that differ only as `change` says.
+    fn repaints(change: impl FnOnce(&mut TaskbarSnapshot, &mut i64)) -> bool {
+        let start = 1_700_000_000_000i64;
+        let snapshot = usagedeck_core::view::demo_snapshot(start);
+        let layout = crate::layout::compute_strip_layout(&snapshot, 2000.0, false);
+        let frame = |snapshot: &TaskbarSnapshot, now_ms: i64| {
+            StripFrame::of(&StripView {
+                origin: (100, 1040),
+                dpi: 96,
+                theme: TaskbarTheme::Dark,
+                snapshot,
+                layout: &layout,
+                hovered: false,
+                hovered_pill: None,
+                hovered_icon_pill: None,
+                hovered_system: false,
+                forced_contrast_backdrop: false,
+                update_flash: None,
+                drag_state: None,
+                strip_alpha: 255,
+                collapsing_pill: None,
+                now_ms,
+            })
+        };
+        let mut next = snapshot.clone();
+        // Half a minute in, so no demo countdown is on a minute boundary.
+        let mut now = start + 30_000;
+        let painted = frame(&snapshot, now);
+        change(&mut next, &mut now);
+        painted != frame(&next, now)
+    }
+
+    #[test]
+    fn idle_ticks_do_not_repaint_the_strip() {
+        assert!(!repaints(|_, _| {}));
+        assert!(!repaints(|_, now| *now += 300));
+        // A fresh poll with the same numbers, and process lists only the hover card shows.
+        assert!(!repaints(|s, _| s.updated_at_ms += 60_000));
+        assert!(!repaints(|s, _| s.system.as_mut().unwrap().top_cpu.clear()));
+        assert!(!repaints(|s, _| {
+            let sys = s.system.as_mut().unwrap();
+            sys.cpu_percent = sys.cpu_percent.round() + 0.2;
+            sys.memory_used_bytes += 4096;
+        }));
+    }
+
+    #[test]
+    fn visible_changes_repaint_the_strip() {
+        assert!(repaints(|_, now| *now += 60_000), "countdown moved on");
+        assert!(repaints(
+            |s, _| s.items[0].taskbar_bars[0].percent = Some(99.0)
+        ));
+        assert!(repaints(
+            |s, _| s.system.as_mut().unwrap().cpu_percent += 5.0
+        ));
+        assert!(repaints(
+            |s, _| s.taskbar_meter_style = TaskbarMeterStyle::SegmentedBar
+        ));
+        assert!(repaints(|s, _| s.items.truncate(1)));
+    }
+
+    #[test]
+    fn system_row_colour_change_repaints_within_the_same_whole_percent() {
+        let frame_row = |pct: f64| (pct.round() as i64, system_severity(pct));
+        assert_eq!(frame_row(69.6).0, frame_row(70.4).0);
+        assert_ne!(frame_row(69.6), frame_row(70.4));
     }
 }

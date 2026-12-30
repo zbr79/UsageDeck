@@ -107,6 +107,15 @@ behind a stdin-only token, UsageDeck delegates read-only quota retrieval to the 
 (`agy --output-format json --print-timeout 25s -p /usage` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`).
 UsageDeck never refreshes or modifies Antigravity's OAuth tokens.
 
+**GitHub Copilot (off by default).** A GitHub sign-in can usually do more than show Copilot usage,
+so nothing below is read until **Copilot** is turned on in Settings. UsageDeck then looks for the
+Copilot CLI's github.com sign-ins in Windows Credential Manager (`copilot-cli/https://github.com:*`)
+or, when the CLI could not use it, in `%USERPROFILE%\.copilot\config.json` (`COPILOT_HOME`). Only
+when there are none, it uses the GitHub CLI's active github.com account: Credential Manager
+(`gh:github.com:`) or `%APPDATA%\GitHub CLI\hosts.yml` (`GH_CONFIG_DIR`, `XDG_CONFIG_HOME`). The
+token is sent to `api.github.com` only, for one read-only request, and is never stored or logged.
+GitHub Enterprise hosts and VS Code's own sign-in are not read.
+
 | App                     | What is read (read-only)                                                                                                                                                                    |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code             | `~/.claude/.credentials.json` (`claudeAiOauth`), `~/.claude.json` (account email / plan)                                                                                                    |
@@ -118,6 +127,7 @@ UsageDeck never refreshes or modifies Antigravity's OAuth tokens.
 | Grok Bot                | `%APPDATA%\Grok Bot\sand-secrets.json` and `Local State` (fails closed on decryption error; falls back to Cursor only when absent)                                                          |
 | OpenCode                | Windows Credential Manager (`UsageDeck`), `OPENCODE_API_KEY`, `auth.json`, and `opencode.db` (`SQLITE_OPEN_READ_ONLY`)                                                                      |
 | Antigravity             | Local `language_server` / `agy` loopback RPC (`127.0.0.1`), `*Antigravity*\User\globalStorage\state.vscdb` (`SQLITE_OPEN_READ_ONLY`), Credential Manager (`*antigravity*`), and `~/.gemini/` |
+| GitHub Copilot          | Only when turned on: Credential Manager (`copilot-cli/*`, else `gh:github.com:`), `~/.copilot/config.json`, `%APPDATA%\GitHub CLI\hosts.yml`                                                 |
 
 ## What the app stores
 
@@ -202,6 +212,7 @@ nothing else:
 | Codex                     | `GET https://chatgpt.com/backend-api/wham/usage`, `.../wham/rate-limit-reset-credits`                              | Codex CLI access token (`Authorization: Bearer`)        |
 | Claude                    | `GET https://api.anthropic.com/api/oauth/usage`, `GET https://api.anthropic.com/api/oauth/profile`                 | Claude OAuth access token (`Authorization: Bearer`)     |
 | Antigravity               | `POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` (fallback `cloudcode-pa.googleapis.com`) | Antigravity Google OAuth token (`Authorization: Bearer`) |
+| GitHub Copilot            | `GET https://api.github.com/copilot_internal/user` (only when turned on)                                           | Copilot CLI or GitHub CLI token (`Authorization: Bearer`) |
 | Updater                   | `GET https://api.github.com/repos/zbr79/UsageDeck/releases/latest` (+ SHA-256 verified release asset)              | None                                                    |
 
 Each token goes only to its own provider. No telemetry, no analytics, no third-party token-refresh
