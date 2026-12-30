@@ -12,8 +12,11 @@ base64 = "0.22"
 chrono.workspace = true
 keyring = { version = "3", features = ["windows-native"] }
 log.workspace = true
+memchr = "2"
+percent-encoding = "2"
 reqwest.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled"] }
+ruzstd = "0.9"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -1,5 +1,12 @@
 //! The readers of each tool's local logs.
 
+mod claude_code;
+mod codex;
+mod copilot;
+mod grok;
+mod log_files;
+pub mod project;
+
 use super::UsageRecord;
 use crate::view::ProviderKind;
 use std::collections::BTreeMap;
@@ -65,7 +72,12 @@ pub trait LogSource: Send + Sync {
 
 /// Every reader, in no particular order.
 pub fn all() -> Vec<Box<dyn LogSource>> {
-    Vec::new()
+    vec![
+        Box::new(claude_code::ClaudeCode),
+        Box::new(codex::Codex),
+        Box::new(copilot::Copilot),
+        Box::new(grok::Grok),
+    ]
 }
 
 /// Collects records in memory.
