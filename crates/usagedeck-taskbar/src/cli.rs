@@ -7,9 +7,19 @@
 //!   folder, so a diagnostic run need not touch the real index files.
 //! - `--fullscreen-probe`: print one full-screen reading (notification state, foreground window
 //!   class, whether it covers its monitor, verdict). Never prints a window title.
+//! - `--backup-now`: back up all UsageDeck data and saved API keys, and print the backup's id.
+//!   Fine while UsageDeck is running.
+//! - `--list-backups`: one tab-separated line per backup, newest first, after a header line: id,
+//!   date, trigger, version of the data, number of files, number of API keys.
+//! - `--restore-backup <id>`: put that backup back and print the id of the backup that undoes it.
+//!   Refuses while UsageDeck is running.
+//!
+//! The backup modes exit with 0 when done, 1 when it did not work, 2 for wrong usage and 3 when
+//! UsageDeck is running. Results go to stdout, everything else to stderr.
 //!
 //! No mode ever prints an API key or a full account label.
 
+use crate::safety;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -17,6 +27,7 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use usagedeck_core::backup::{self, Backup, Trigger};
 use usagedeck_core::store::{
     apply_settings_patch, read_json_untouched, write_json_atomic, Account, CredentialVault, Store,
     ACCOUNTS_FILE, SEEN_ACCOUNTS_FILE, USAGE_CACHE_FILE,
@@ -39,12 +50,19 @@ pub fn try_run_args(args: &[String]) -> Option<i32> {
         && mode != "--dump"
         && mode != "--pace"
         && mode != "--fullscreen-probe"
+        && mode != "--backup-now"
+        && mode != "--list-backups"
+        && mode != "--restore-backup"
     {
         return None;
     }
     attach_console();
-    if mode == "--fullscreen-probe" {
-        return Some(fullscreen_probe());
+    match mode {
+        "--fullscreen-probe" => return Some(fullscreen_probe()),
+        "--backup-now" => return Some(backup_now()),
+        "--list-backups" => return Some(list_backups()),
+        "--restore-backup" => return Some(restore_backup(args.get(1).map(String::as_str))),
+        _ => {}
     }
     let custom_dir = (mode == "--pace")
         .then(|| args.get(1).map(PathBuf::from))
@@ -101,6 +119,14 @@ where
     args.into_iter().any(|a| a.as_ref() == "--updated")
 }
 
+/// The process to wait for before starting: `usagedeck.exe --after-exit <pid>`, used when
+/// UsageDeck restarts itself.
+pub fn after_exit_pid<S: AsRef<str>>(args: &[S]) -> Option<u32> {
+    let flag = args.iter().position(|a| a.as_ref() == "--after-exit")?;
+    let pid = args.get(flag + 1)?.as_ref().parse().ok()?;
+    (pid != 0).then_some(pid)
+}
+
 /// Release builds use the GUI subsystem: without an inherited stdout (a pipe or a file), attach
 /// to the parent console so CLI output is visible when run from cmd or PowerShell.
 fn attach_console() {
@@ -149,6 +175,83 @@ pub fn fullscreen_probe() -> i32 {
         }
     );
     0
+}
+
+// ---- backups ----------------------------------------------------------------------------------
+
+fn backup_now() -> i32 {
+    match safety::back_up_now() {
+        Ok(made) => {
+            println!("{}", made.id);
+            if made.keys_unreadable > 0 {
+                eprintln!(
+                    "API keys that could not be read, so not in this backup: {}",
+                    made.keys_unreadable
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("backup failed: {}", safety::describe(&e));
+            1
+        }
+    }
+}
+
+fn list_backups() -> i32 {
+    let Some(root) = backup::default_backup_root() else {
+        eprintln!("LOCALAPPDATA is not set");
+        return 2;
+    };
+    println!("id\tdate\ttrigger\tdata version\tfiles\tkeys");
+    for b in backup::list(&root) {
+        println!("{}", backup_line(&b));
+    }
+    0
+}
+
+fn backup_line(b: &Backup) -> String {
+    let trigger = match b.trigger {
+        Trigger::VersionChange => "version-change",
+        Trigger::BeforeUpdate => "before-update",
+        Trigger::BeforeRestore => "before-restore",
+        Trigger::Manual => "manual",
+    };
+    format!(
+        "{}\t{}\t{trigger}\t{}\t{}\t{}",
+        b.id,
+        b.created.format("%Y-%m-%d %H:%M:%S"),
+        b.data_version.as_deref().unwrap_or("unknown"),
+        b.files,
+        b.keys
+    )
+}
+
+fn restore_backup(id: Option<&str>) -> i32 {
+    let Some(id) = id else {
+        eprintln!("usage: usagedeck --restore-backup <id>   (ids: usagedeck --list-backups)");
+        return 2;
+    };
+    let Some(lock) = safety::InstanceLock::acquire() else {
+        eprintln!("UsageDeck is running. Quit it first, then try again.");
+        return 3;
+    };
+    match safety::restore_now(&lock, id) {
+        Ok(report) => {
+            println!("{}", report.undo.id);
+            if report.keys_failed > 0 {
+                eprintln!(
+                    "API keys that could not be put back: {}",
+                    report.keys_failed
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("restore failed: {e}");
+            1
+        }
+    }
 }
 
 // ---- --pace -----------------------------------------------------------------------------------
@@ -486,6 +589,58 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn after_exit_takes_only_a_real_process_id() {
+        for (args, expected) in [
+            (&["--after-exit", "4321"][..], Some(4321)),
+            (&["--settings", "--after-exit", "7"], Some(7)),
+            (&["--after-exit"], None),
+            (&["--after-exit", "0"], None),
+            (&["--after-exit", "-5"], None),
+            (&["--after-exit", "abc"], None),
+            (&["--after-exit", "--settings"], None),
+            (&["--after-exit", "99999999999"], None),
+            (&["4321"], None),
+            (&[], None),
+        ] {
+            assert_eq!(after_exit_pid(args), expected, "{args:?}");
+        }
+        // It is a normal start, not a headless mode.
+        assert_eq!(try_run_args(&["--after-exit".into(), "4321".into()]), None);
+    }
+
+    #[test]
+    fn backup_lines_have_one_field_per_column() {
+        use chrono::TimeZone;
+        let mut b = Backup {
+            id: "2026-12-30_14-05-12_v2.16.13".into(),
+            path: PathBuf::from("x"),
+            created: chrono::Local
+                .with_ymd_and_hms(2026, 12, 30, 14, 5, 12)
+                .unwrap(),
+            trigger: Trigger::VersionChange,
+            data_version: Some("2.16.13".into()),
+            app_version: "2.17.0".into(),
+            to_version: Some("2.17.0".into()),
+            files: 7,
+            bytes: 1_234,
+            keys: 2,
+            keys_unreadable: 0,
+        };
+        assert_eq!(
+            backup_line(&b),
+            "2026-12-30_14-05-12_v2.16.13\t2026-12-30 14:05:12\tversion-change\t2.16.13\t7\t2"
+        );
+        b.data_version = None;
+        b.trigger = Trigger::Manual;
+        assert!(backup_line(&b).ends_with("\tmanual\tunknown\t7\t2"));
+    }
+
+    #[test]
+    fn restore_without_an_id_is_wrong_usage() {
+        assert_eq!(try_run_args(&["--restore-backup".into()]), Some(2));
     }
 
     #[test]

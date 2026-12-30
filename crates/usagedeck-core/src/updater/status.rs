@@ -4,6 +4,7 @@
 //! Only a check the user asked for shows its progress and result. A background check shows
 //! nothing until it has a verified installer: its "up to date" and its failures leave `Idle`.
 
+use super::hold::UpdateHold;
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -234,6 +235,11 @@ impl Machine {
 /// What the auto-install watcher decided on its last look.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoInstall {
+    /// Automatic updates are paused; only a click on Install installs.
+    Held {
+        /// Version the user went back from; `None` when they switched updates off themselves.
+        went_back_from: Option<String>,
+    },
     /// A development or cargo-target build never replaces itself.
     DevBuild,
     NothingReady,
@@ -249,6 +255,12 @@ pub enum AutoInstall {
 impl fmt::Display for AutoInstall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Held {
+                went_back_from: Some(version),
+            } => write!(f, "paused since going back from {version}"),
+            Self::Held {
+                went_back_from: None,
+            } => f.write_str("paused, automatic updates are switched off"),
             Self::DevBuild => f.write_str("never in a development build"),
             Self::NothingReady => f.write_str("no update ready"),
             Self::WaitingForSettings { version } => {
@@ -264,11 +276,18 @@ impl fmt::Display for AutoInstall {
 
 /// Install the ready update as soon as it is downloaded, except while the settings window is open
 /// (the restart would close it; it offers "Update available" instead); then once it closes.
+/// Never while updates are on hold, whether or not one is ready.
 pub fn decide_auto_install(
     ready: Option<&str>,
+    hold: Option<&UpdateHold>,
     settings_open: bool,
     dev_build: bool,
 ) -> AutoInstall {
+    if let Some(hold) = hold {
+        return AutoInstall::Held {
+            went_back_from: hold.went_back_from.clone(),
+        };
+    }
     if dev_build {
         return AutoInstall::DevBuild;
     }
@@ -467,13 +486,13 @@ mod tests {
     fn auto_install_runs_at_once_unless_settings_is_open() {
         let ready = Some("1.5.3");
         assert_eq!(
-            decide_auto_install(ready, false, false),
+            decide_auto_install(ready, None, false, false),
             AutoInstall::Install {
                 version: "1.5.3".into()
             }
         );
         assert_eq!(
-            decide_auto_install(ready, true, false),
+            decide_auto_install(ready, None, true, false),
             AutoInstall::WaitingForSettings {
                 version: "1.5.3".into()
             }
@@ -483,11 +502,11 @@ mod tests {
     #[test]
     fn auto_install_never_runs_without_an_update_or_in_a_dev_build() {
         assert_eq!(
-            decide_auto_install(None, false, false),
+            decide_auto_install(None, None, false, false),
             AutoInstall::NothingReady
         );
         assert_eq!(
-            decide_auto_install(Some("1.5.3"), false, true),
+            decide_auto_install(Some("1.5.3"), None, false, true),
             AutoInstall::DevBuild
         );
     }
@@ -502,7 +521,7 @@ mod tests {
         m.install_failed("access denied".into());
         assert_eq!(m.ready_version(), None);
         assert_eq!(
-            decide_auto_install(m.ready_version(), false, false),
+            decide_auto_install(m.ready_version(), None, false, false),
             AutoInstall::NothingReady
         );
         check(&mut m, Trigger::Background, ready("1.5.3"));
@@ -521,6 +540,42 @@ mod tests {
             "installing 1.5.3"
         );
         assert_eq!(AutoInstall::NothingReady.to_string(), "no update ready");
+        assert_eq!(
+            AutoInstall::Held {
+                went_back_from: Some("3.0.0".into())
+            }
+            .to_string(),
+            "paused since going back from 3.0.0"
+        );
+        assert_eq!(
+            AutoInstall::Held {
+                went_back_from: None
+            }
+            .to_string(),
+            "paused, automatic updates are switched off"
+        );
+    }
+
+    #[test]
+    fn a_hold_stops_every_automatic_install() {
+        for went_back_from in [None, Some("3.0.0".to_string())] {
+            let hold = UpdateHold {
+                went_back_from: went_back_from.clone(),
+            };
+            for ready in [None, Some("3.0.0")] {
+                for (settings_open, dev_build) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    assert_eq!(
+                        decide_auto_install(ready, Some(&hold), settings_open, dev_build),
+                        AutoInstall::Held {
+                            went_back_from: went_back_from.clone()
+                        },
+                        "ready={ready:?} settings_open={settings_open} dev_build={dev_build}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

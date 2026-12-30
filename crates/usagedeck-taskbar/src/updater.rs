@@ -19,6 +19,11 @@
 //!   (manual `check_now` still works).
 //! - Auto-install waits while `pause_auto_install` is `true` (e.g., while the Settings dialog is
 //!   open) and proceeds once it clears.
+//! - While updates are on hold (the user went back to this version, or switched updates off) there
+//!   are no background checks and nothing installs by itself. A manual check still finds and
+//!   downloads an update, and an explicit click on Install installs it.
+//! - The user's data is backed up before the installer starts. A backup that fails never stops the
+//!   update.
 
 use chrono::{Local, TimeZone};
 use std::fmt;
@@ -27,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{self, UnboundedSender};
+use usagedeck_core::updater::hold::UpdateHold;
 use usagedeck_core::updater::release::{
     is_newer, parse_release, parse_release_tag_from_location, verify, Release, UpdateError, Version,
 };
@@ -64,6 +70,16 @@ pub type UpdateStartingCallback = Arc<dyn Fn(&str) + Send + Sync>;
 /// Defaults to `std::process::exit(0)` when not provided.
 pub type ExitCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// Reads the hold on automatic updates. Asked every second, so it must be cheap.
+pub type HoldSource = Arc<dyn Fn() -> Option<UpdateHold> + Send + Sync>;
+
+/// Callback that backs up the user's data before the installer of the given version starts. Runs
+/// off the UI thread and may block for a moment.
+pub type BeforeInstallCallback = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Starts a verified installer; replaced in tests.
+type InstallerLauncher = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
 /// Configuration for [`start_updater_with_options`].
 pub struct UpdaterOptions {
     pub current_version: String,
@@ -73,6 +89,9 @@ pub struct UpdaterOptions {
     pub on_status_change: Option<StatusCallback>,
     pub on_update_starting: Option<UpdateStartingCallback>,
     pub on_exit_for_update: Option<ExitCallback>,
+    pub hold: HoldSource,
+    /// `None` makes no backup, so nothing but the app itself touches the real data folder.
+    pub before_install: Option<BeforeInstallCallback>,
 }
 
 impl Default for UpdaterOptions {
@@ -84,6 +103,8 @@ impl Default for UpdaterOptions {
             on_status_change: None,
             on_update_starting: None,
             on_exit_for_update: None,
+            hold: Arc::new(crate::safety::update_hold),
+            before_install: None,
         }
     }
 }
@@ -92,7 +113,15 @@ impl Default for UpdaterOptions {
 enum UpdaterCmd {
     RunCheck { manual: bool },
     PollAutoInstall,
+    HoldChanged,
     Stop,
+}
+
+/// The installer to run, taken when the install was decided.
+#[derive(Debug, Clone)]
+struct InstallJob {
+    version: String,
+    installer: PathBuf,
 }
 
 struct UpdaterInner {
@@ -108,6 +137,16 @@ struct UpdaterInner {
     on_status_change: Option<StatusCallback>,
     on_update_starting: Option<UpdateStartingCallback>,
     on_exit_for_update: Option<ExitCallback>,
+    hold: HoldSource,
+    before_install: Option<BeforeInstallCallback>,
+    launch_installer: InstallerLauncher,
+}
+
+fn launch_installer(installer: &Path) -> std::io::Result<()> {
+    std::process::Command::new(installer)
+        .args(INSTALLER_ARGS)
+        .spawn()
+        .map(drop)
 }
 
 impl UpdaterInner {
@@ -220,33 +259,69 @@ impl UpdaterInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    fn poll_auto_install(&self) {
+    fn auto_install_decision(&self) -> AutoInstall {
         let ready = self.lock_machine().ready_version().map(str::to_string);
+        let hold = (self.hold)();
         let paused = self.pause_auto_install.load(Ordering::Acquire);
-        let decision = decide_auto_install(ready.as_deref(), paused, self.dev_build);
+        decide_auto_install(ready.as_deref(), hold.as_ref(), paused, self.dev_build)
+    }
+
+    fn poll_auto_install(&self) {
+        let decision = self.auto_install_decision();
         self.decided(&decision);
         if matches!(decision, AutoInstall::Install { .. }) {
-            // On success the app exits; a failure is already recorded on the state machine.
-            let _ = self.install_now();
+            if let Ok(Some(job)) = self.claim_install() {
+                // On success the app exits; a failure is already recorded on the state machine.
+                let _ = self.run_install(&job, true);
+            }
         }
     }
 
-    fn install_now(&self) -> Result<(), String> {
-        let Some(installer) = self.lock_machine().installer().map(Path::to_path_buf) else {
-            return Err("no update is ready to install".into());
+    /// Take the ready update for installing. `Ok(None)` when an install is already under way.
+    fn claim_install(&self) -> Result<Option<InstallJob>, String> {
+        let job = {
+            let machine = self.lock_machine();
+            match (machine.ready_version(), machine.installer()) {
+                (Some(version), Some(installer)) => InstallJob {
+                    version: version.to_string(),
+                    installer: installer.to_path_buf(),
+                },
+                _ => return Err("no update is ready to install".into()),
+            }
         };
-        if self
-            .installing
+        Ok(self.block_installs().then_some(job))
+    }
+
+    /// False when an install is already under way.
+    fn block_installs(&self) -> bool {
+        self.installing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+            .is_ok()
+    }
+
+    fn unblock_installs(&self) {
+        self.installing.store(false, Ordering::Release);
+    }
+
+    /// Back up, start the installer and exit. Blocks for the backup, so never on the UI thread.
+    /// Takes no lock while the backup runs.
+    fn run_install(&self, job: &InstallJob, automatic: bool) -> Result<(), String> {
+        if let Some(back_up) = &self.before_install {
+            if let Err(e) = back_up(&job.version) {
+                log::warn!(
+                    "backup before updating to {} failed, updating anyway: {e}",
+                    job.version
+                );
+            }
+        }
+        // Settings may have been opened, or updates paused, while the backup ran.
+        if automatic && !matches!(self.auto_install_decision(), AutoInstall::Install { .. }) {
+            self.unblock_installs();
             return Ok(());
         }
-        if let Err(e) = std::process::Command::new(&installer)
-            .args(INSTALLER_ARGS)
-            .spawn()
-        {
-            self.installing.store(false, Ordering::Release);
+        let installer = &job.installer;
+        if let Err(e) = (self.launch_installer)(installer) {
+            self.unblock_installs();
             log::warn!("could not start {}: {e}", installer.display());
             let message = format!("Could not start the installer: {e}");
             self.update(|m| m.install_failed(message.clone()));
@@ -259,6 +334,30 @@ impl UpdaterInner {
             std::process::exit(0);
         }
         Ok(())
+    }
+
+    /// Updates were paused or switched back on: refresh what the diagnostics and Settings say.
+    fn show_hold_change(&self) {
+        self.record_diagnostics();
+        if let Some(cb) = &self.on_status_change {
+            cb(&self.status());
+        }
+    }
+
+    /// Whether a background check may start now. Never while updates are on hold.
+    fn begin_background_check(&self) -> bool {
+        if self.dev_build {
+            return false;
+        }
+        if (self.hold)().is_some() {
+            log::debug!("background update check skipped: updates are paused");
+            return false;
+        }
+        let begun = self.update(|m| m.begin(Trigger::Background));
+        if !begun {
+            log::info!("update check already in progress");
+        }
+        begun
     }
 
     fn etag_for_check(&self, manual: bool) -> Option<String> {
@@ -407,9 +506,46 @@ impl UpdaterHandle {
             .map(str::to_string)
     }
 
-    /// Launch the downloaded verified update installer immediately and exit for restart.
+    /// Install the downloaded update because the user clicked Install, also while updates are on
+    /// hold. Returns at once: the backup, the installer start and the exit happen on another
+    /// thread. `Err` when no update is ready. An installer that does not start is looked at again
+    /// with a manual check, which downloads it anew if the file is gone or damaged.
     pub fn install_now(&self) -> Result<(), String> {
-        self.inner.install_now()
+        let Some(job) = self.inner.claim_install()? else {
+            return Ok(());
+        };
+        log::info!("installing {} on request", job.version);
+        let handle = self.clone();
+        let install = move || {
+            if let Err(e) = handle.inner.run_install(&job, false) {
+                log::warn!("install on request failed: {e}");
+                let _ = handle.check_now();
+            }
+        };
+        let started = std::thread::Builder::new()
+            .name("usagedeck-install".into())
+            .spawn(install);
+        if let Err(e) = started {
+            self.inner.unblock_installs();
+            return Err(format!("could not start a thread: {e}"));
+        }
+        Ok(())
+    }
+
+    /// Keep any installer from starting, because this process is about to restart itself. False
+    /// when an install is already under way.
+    pub fn block_installs(&self) -> bool {
+        self.inner.block_installs()
+    }
+
+    /// Undo [`Self::block_installs`].
+    pub fn unblock_installs(&self) {
+        self.inner.unblock_installs();
+    }
+
+    /// The hold changed. Once it is lifted, this checks for updates right away.
+    pub fn hold_changed(&self) {
+        let _ = self.inner.cmd_tx.send(UpdaterCmd::HoldChanged);
     }
 
     /// Pause or resume automatic installation (set `true` while Settings is open).
@@ -451,6 +587,9 @@ pub fn start_updater_with_options(options: UpdaterOptions) -> UpdaterHandle {
         on_status_change: options.on_status_change,
         on_update_starting: options.on_update_starting,
         on_exit_for_update: options.on_exit_for_update,
+        hold: options.hold,
+        before_install: options.before_install,
+        launch_installer: Arc::new(launch_installer),
     });
     inner.record_diagnostics();
 
@@ -477,10 +616,8 @@ pub fn start_updater_with_options(options: UpdaterOptions) -> UpdaterHandle {
                     Some(tokio::spawn(async move {
                         tokio::time::sleep(FIRST_CHECK).await;
                         loop {
-                            if bg_inner.update(|m| m.begin(Trigger::Background)) {
+                            if bg_inner.begin_background_check() {
                                 run_check(&bg_inner, false).await;
-                            } else {
-                                log::info!("update check already in progress");
                             }
                             tokio::time::sleep(CHECK_INTERVAL).await;
                         }
@@ -505,6 +642,16 @@ pub fn start_updater_with_options(options: UpdaterOptions) -> UpdaterHandle {
                         }
                         UpdaterCmd::PollAutoInstall => {
                             thread_inner.poll_auto_install();
+                        }
+                        UpdaterCmd::HoldChanged => {
+                            thread_inner.show_hold_change();
+                            thread_inner.poll_auto_install();
+                            if thread_inner.begin_background_check() {
+                                let check_inner = Arc::clone(&thread_inner);
+                                tokio::spawn(async move {
+                                    run_check(&check_inner, false).await;
+                                });
+                            }
                         }
                         UpdaterCmd::Stop => break,
                     }
@@ -881,8 +1028,209 @@ mod tests {
             on_status_change,
             on_update_starting: None,
             on_exit_for_update: Some(Arc::new(|| {})),
+            hold: Arc::new(|| None),
+            before_install: None,
+            launch_installer: Arc::new(|_| Err(std::io::Error::other("no installer in tests"))),
         };
         (inner, cmd_rx)
+    }
+
+    type Events = Arc<Mutex<Vec<String>>>;
+    type Hold = Arc<Mutex<Option<UpdateHold>>>;
+
+    /// An installed (not a dev) build with 3.0.0 downloaded, a hold the test can change, and a
+    /// record of what an install does, in order.
+    fn ready_inner(
+        backup: Result<(), String>,
+        launch_works: bool,
+    ) -> (
+        UpdaterInner,
+        mpsc::UnboundedReceiver<UpdaterCmd>,
+        Hold,
+        Events,
+    ) {
+        let (mut inner, rx) = test_inner(false, Arc::new(AtomicBool::new(false)), None);
+        let events: Events = Arc::default();
+        let hold: Hold = Arc::default();
+        let source = Arc::clone(&hold);
+        inner.hold = Arc::new(move || source.lock().unwrap().clone());
+        let log = Arc::clone(&events);
+        inner.before_install = Some(Arc::new(move |version| {
+            log.lock().unwrap().push(format!("backup for {version}"));
+            backup.clone()
+        }));
+        let log = Arc::clone(&events);
+        inner.launch_installer = Arc::new(move |path| {
+            log.lock()
+                .unwrap()
+                .push(format!("start {}", path.display()));
+            if launch_works {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("blocked"))
+            }
+        });
+        let log = Arc::clone(&events);
+        inner.on_exit_for_update = Some(Arc::new(move || {
+            log.lock().unwrap().push("exit".into());
+        }));
+        assert!(inner.update(|m| m.begin(Trigger::Background)));
+        inner.update(|m| {
+            m.finish(
+                Outcome::Ready {
+                    version: "3.0.0".into(),
+                    installer: PathBuf::from("setup.exe"),
+                },
+                500,
+            )
+        });
+        (inner, rx, hold, events)
+    }
+
+    fn held(went_back_from: Option<&str>) -> Option<UpdateHold> {
+        Some(UpdateHold {
+            went_back_from: went_back_from.map(str::to_string),
+        })
+    }
+
+    /// Wait for the install thread to have done `count` things.
+    fn wait_for(events: &Events, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = events.lock().unwrap().clone();
+            if seen.len() >= count || Instant::now() > deadline {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_update_backs_up_first_and_goes_ahead_when_that_fails() {
+        for backup in [Ok(()), Err("disk full".to_string())] {
+            let (inner, _rx, _hold, events) = ready_inner(backup, true);
+            inner.poll_auto_install();
+            assert_eq!(
+                *events.lock().unwrap(),
+                ["backup for 3.0.0", "start setup.exe", "exit"]
+            );
+            // The installer is on its way: another look must not start a second one.
+            inner.poll_auto_install();
+            assert_eq!(events.lock().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_failed_installer_start_is_reported_and_can_be_retried() {
+        let (inner, _rx, _hold, events) = ready_inner(Ok(()), false);
+        inner.poll_auto_install();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["backup for 3.0.0", "start setup.exe"]
+        );
+        assert!(matches!(inner.status().phase, Phase::Failed { .. }));
+        assert!(inner.block_installs(), "free again for the next try");
+    }
+
+    #[test]
+    fn a_hold_stops_background_checks_and_installs_until_it_is_lifted() {
+        for from in [None, Some("3.0.0")] {
+            let (inner, _rx, hold, events) = ready_inner(Ok(()), true);
+            *hold.lock().unwrap() = held(from);
+            assert!(!inner.begin_background_check());
+            inner.poll_auto_install();
+            assert!(events.lock().unwrap().is_empty());
+            assert!(matches!(inner.status().phase, Phase::Ready { .. }));
+            assert!(inner
+                .auto_install_report()
+                .starts_with("Auto-install: paused"));
+
+            *hold.lock().unwrap() = None;
+            assert!(inner.begin_background_check());
+            inner.poll_auto_install();
+            assert_eq!(events.lock().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn dev_builds_never_check_in_the_background() {
+        let (inner, _rx) = test_inner(true, Arc::new(AtomicBool::new(false)), None);
+        assert!(!inner.begin_background_check());
+    }
+
+    #[test]
+    fn a_manual_check_while_held_downloads_but_leaves_installing_to_a_click() {
+        let (inner, _rx, hold, events) = ready_inner(Ok(()), true);
+        *hold.lock().unwrap() = held(Some("3.0.0"));
+        assert!(inner.update(|m| m.begin(Trigger::Manual)));
+        assert!(inner.apply_check_reply(Ok(CheckReply::Ready {
+            version: v(3, 0, 0),
+            installer: PathBuf::from("setup.exe"),
+        })));
+        inner.poll_auto_install();
+        assert!(events.lock().unwrap().is_empty());
+
+        let handle = UpdaterHandle {
+            inner: Arc::new(inner),
+        };
+        handle.install_now().unwrap();
+        assert_eq!(
+            wait_for(&events, 3),
+            ["backup for 3.0.0", "start setup.exe", "exit"]
+        );
+    }
+
+    #[test]
+    fn an_automatic_install_stops_when_updates_are_paused_during_the_backup() {
+        let (mut inner, _rx, hold, events) = ready_inner(Ok(()), true);
+        inner.before_install = Some(Arc::new(move |_| {
+            *hold.lock().unwrap() = held(None);
+            Ok(())
+        }));
+        inner.poll_auto_install();
+        assert!(events.lock().unwrap().is_empty());
+        assert!(matches!(inner.status().phase, Phase::Ready { .. }));
+        assert!(inner.block_installs(), "a later click can still install");
+    }
+
+    #[test]
+    fn a_click_whose_installer_does_not_start_checks_again() {
+        let (inner, mut rx, _hold, events) = ready_inner(Ok(()), false);
+        let handle = UpdaterHandle {
+            inner: Arc::new(inner),
+        };
+        handle.install_now().unwrap();
+        assert_eq!(wait_for(&events, 2).len(), 2);
+        assert_eq!(
+            rx.blocking_recv(),
+            Some(UpdaterCmd::RunCheck { manual: true })
+        );
+    }
+
+    #[test]
+    fn nothing_installs_while_a_restart_is_being_prepared() {
+        let (inner, _rx, _hold, events) = ready_inner(Ok(()), true);
+        let handle = UpdaterHandle {
+            inner: Arc::new(inner),
+        };
+        assert!(handle.block_installs());
+        assert!(!handle.block_installs());
+        handle.inner.poll_auto_install();
+        handle.install_now().unwrap();
+        assert!(events.lock().unwrap().is_empty());
+        handle.unblock_installs();
+        handle.inner.poll_auto_install();
+        assert_eq!(events.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn lifting_the_hold_wakes_the_running_updater() {
+        let (inner, mut rx, _hold, _events) = ready_inner(Ok(()), true);
+        let handle = UpdaterHandle {
+            inner: Arc::new(inner),
+        };
+        handle.hold_changed();
+        assert_eq!(rx.try_recv().ok(), Some(UpdaterCmd::HoldChanged));
     }
 
     #[test]
@@ -1008,7 +1356,11 @@ mod tests {
     fn install_now_fails_cleanly_when_nothing_is_ready() {
         let pause = Arc::new(AtomicBool::new(false));
         let (inner, _rx) = test_inner(false, pause, None);
-        assert!(inner.install_now().is_err());
+        let handle = UpdaterHandle {
+            inner: Arc::new(inner),
+        };
+        assert!(handle.install_now().is_err());
+        assert!(handle.block_installs(), "nothing is left claimed");
     }
 
     #[test]
