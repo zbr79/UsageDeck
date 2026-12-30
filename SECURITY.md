@@ -46,7 +46,7 @@ Every provider call uses a shared `reqwest` client backed by `rustls`:
 ## OpenCode key copy
 
 Clicking an OpenCode account's icon (or **Copy key**) reads the key from Windows Credential Manager
-in Rust and writes it directly to the Windows clipboard; no key is logged or written to disk.
+in Rust and writes it directly to the Windows clipboard; no key is logged or written to a file.
 
 ## Other apps' credentials: read-only
 
@@ -129,14 +129,37 @@ All in `%APPDATA%\com.usagedeck.app`, protected by your Windows account's file p
 | `accounts.json`      | OpenCode account labels (emails)            | **No keys**                                        |
 | `seen-accounts.json` | Emails of provider accounts already seen    | No tokens. Lets a switched-away account stay listed |
 | `usage-cache.json`   | Last known usage, account emails / plans    | Shown as `cached` when providers are unreachable   |
+| `usage-history.jsonl` | Past usage percentages per account         | Account ids hashed                                 |
+| `claude-logs-index.json`, `spend-buckets.json` | Which Claude Code logs were read (with their folder names), token totals per minute and model | No message text |
 | `window-pos.json`    | Widget position                             |                                                    |
+| `last-version.txt`   | UsageDeck version that ran last             | Shows an update or a step back at the next start   |
+| `update-hold.json`   | That automatic updates are off, and the version you went back from | Only there while they are off |
 
 **OpenCode and Cursor API keys** are stored in **Windows Credential Manager** (generic credentials,
-service `UsageDeck`), never in a file. Settings shows only a masked hint (`oc_sk_…a1b2` / `…a1b2`);
-deleting an account deletes its credential, and account updates write to Credential Manager only
-when a key was added or changed.
+service `UsageDeck`), never in a readable file; backups hold an encrypted copy (see below). Settings
+shows only a masked hint (`oc_sk_…a1b2` / `…a1b2`). Deleting an account deletes its credential, but
+backups made before that still hold the key. UsageDeck writes to Credential Manager only when a key
+was added or changed, and when you restore a backup.
 
 Writes are atomic (temp file + `sync_all` + rename) and serialised per file.
+
+**Backups.** `%LOCALAPPDATA%\UsageDeck Backups`, one folder per backup, protected by your Windows
+account's file permissions like the data folder. They never leave this PC: UsageDeck does not upload
+them anywhere.
+
+- `data\` is a plain copy of the data folder above, so **account emails are in it as readable text**,
+  as they are in the data folder.
+- `keys.dpapi` holds the OpenCode and Cursor API keys saved in UsageDeck, encrypted with Windows
+  DPAPI for your Windows user on this PC. Copied to another PC or opened by another user, it cannot
+  be read. Sign-ins of other apps (Claude, Codex, Cursor, …) are never in a backup.
+- `manifest.json` lists the files with size and SHA-256, the versions involved, and how many keys
+  there are. It names no key and no account.
+- **Kept:** the 10 newest automatic backups, the newest one of each major version, and every backup
+  you made yourself. Older automatic ones are deleted.
+- **Uninstalling keeps them**, even with "Delete settings, logs & saved API keys" ticked. To delete
+  them, remove the folder `%LOCALAPPDATA%\UsageDeck Backups` (**Settings → General → Backups → Open
+  folder**). If a key must not be used any more, revoke it at the provider: deleting files does not
+  do that.
 
 **Logs.** `%LOCALAPPDATA%\com.usagedeck.app\logs\` (tray menu -> _Open log folder_). About 1 MB per
 file, at most 5 files, oldest deleted first. They hold start-up steps, provider request results, and
@@ -156,9 +179,9 @@ logged, or sent anywhere.
 
 **Start at login & Uninstall.** `startAtLogin` toggles `UsageDeck` under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Uninstalling removes program files, shortcuts,
-and startup entries; ticking **Delete the application data** also removes
-`%APPDATA%\com.usagedeck.app`, `%LOCALAPPDATA%\com.usagedeck.app`, and `UsageDeck` entries in
-Windows Credential Manager.
+and startup entries; ticking **Delete settings, logs & saved API keys** (or `/DELETE-DATA` on the
+command line) also removes `%APPDATA%\com.usagedeck.app`, `%LOCALAPPDATA%\com.usagedeck.app`, and
+`UsageDeck` entries in Windows Credential Manager. Backups stay until you delete them (see above).
 
 ## Network
 
@@ -189,7 +212,8 @@ endpoints.
 - **Undocumented endpoints.** Provider usage endpoints are not public APIs and may change or break
   without notice; some requests identify as the provider's own client.
 - **Same-user trust.** Anything running as your Windows user can read the same sign-ins and
-  Credential Manager entries UsageDeck can; UsageDeck does not try to defend against that.
+  Credential Manager entries UsageDeck can, and can open the keys in a backup the same way;
+  UsageDeck does not try to defend against that.
 
 ## Reporting a problem
 

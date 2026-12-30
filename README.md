@@ -38,15 +38,64 @@ Download and run the per-user installer:
 | ---------------------- | ------------------------------------------------------------------------- |
 | `/S`                   | Silent install to `%LOCALAPPDATA%\UsageDeck` (no window)                  |
 | `/P /UPDATE`, `/S /UPDATE` | Silent in-place upgrade (also compatible with UsageDeck v1.x updaters) |
-| `/UNINSTALL`           | Interactive uninstaller                                                   |
-| `/UNINSTALL /S`        | Silent uninstall (removes `usagedeck.exe`, shortcuts, and registry entry) |
+| `/UNINSTALL`, `/UNINSTALL /S` | Silent uninstall (removes `usagedeck.exe`, shortcuts, and registry entry; your data stays) |
+| `/UNINSTALL /S /DELETE-DATA` | Also deletes settings, logs, and saved API keys. Backups stay       |
+
+Uninstalling from Windows **Settings → Apps → Installed apps** does the same as `/UNINSTALL`. To
+choose what is deleted, run `UsageDeck-Setup.exe` and click **Uninstall** there.
 
 ### Automatic updates
 
 UsageDeck checks GitHub Releases shortly after startup and periodically in the background. When a
 newer version is published, it downloads `UsageDeck-Setup.exe`, verifies its SHA-256 digest against
-the release metadata, and runs a silent in-place update automatically. Existing UsageDeck v1.x
-installations also upgrade seamlessly to v2.0.0 through the same `UsageDeck-Setup.exe` release URL.
+the release metadata, backs up your data, and runs a silent in-place update automatically. Existing
+UsageDeck v1.x installations also upgrade seamlessly through the same `UsageDeck-Setup.exe` release
+URL.
+
+To decide yourself when to update, turn off **Settings → General → Update automatically**. UsageDeck
+turns it off for you when you go back to an older version (see below).
+
+---
+
+## Backups and going back
+
+Since 2.17.0, UsageDeck keeps backups of its data on your PC, so an update that goes wrong cannot
+cost you your setup.
+
+**What is in a backup:** everything UsageDeck stores: settings, nicknames, accounts, usage history,
+and your saved API keys. The keys are encrypted by Windows and can only be opened by your Windows
+user on this PC.
+
+**When one is made:** before UsageDeck installs an update, when a different version starts for the
+first time (before it touches anything), before a restore, and whenever you click **Back up now**.
+
+**Where:** `%LOCALAPPDATA%\UsageDeck Backups`, one folder per backup. Nothing is uploaded.
+Uninstalling UsageDeck leaves this folder alone; delete it yourself if you no longer want it.
+
+**How many are kept:** the 10 newest automatic ones, plus the newest one of each major version (2.x,
+3.x, …), plus every backup you made yourself.
+
+### Restore a backup
+
+Open **Settings → General → Backups**, click **Restore…**, and pick one. UsageDeck restarts and your
+data is back to how it was then. What you had until that moment is backed up first, so you can undo
+it the same way.
+
+### Go back to 2.17.0 from a newer version
+
+1. Download `UsageDeck-Setup.exe` from the
+   [v2.17.0 release page](https://github.com/zbr79/UsageDeck/releases/tag/v2.17.0) and run it. It
+   installs over the newer version.
+2. Start UsageDeck. It asks whether to put your data back to how it was before the newer version
+   ran. **Yes** restores that backup, **No** keeps the data as it is now.
+
+UsageDeck then stays on 2.17.0: automatic updates are paused until you turn **Update automatically**
+back on in **Settings → General**, or install the version you left (or a newer one) yourself.
+
+Going back to any other version works the same way, as long as it is 2.17.0 or newer.
+
+Going back to **2.16.13 or older does not last**: those versions always update themselves, so they
+are back on the newest version within minutes. They also make no backups and cannot restore any.
 
 ---
 
@@ -72,8 +121,10 @@ UsageDeck v2.0.0 keeps full compatibility with v1.x data directories:
 
 - **Settings & caches**: `%APPDATA%\com.usagedeck.app` (`settings.json`, `accounts.json`,
   `seen-accounts.json`, `usage-cache.json`) — all writes are atomic (temp file + rename).
-- **OpenCode API keys**: stored exclusively in **Windows Credential Manager** (service
-  `UsageDeck`), never on disk.
+- **API keys you add** (OpenCode, Cursor): stored in **Windows Credential Manager** (service
+  `UsageDeck`), never in a readable file. Backups hold a copy that Windows encrypted for your user.
+- **Backups**: `%LOCALAPPDATA%\UsageDeck Backups` (see
+  [Backups and going back](#backups-and-going-back)).
 - **Logs & crash reports**: `%LOCALAPPDATA%\com.usagedeck.app\logs\`.
 
 ---
@@ -84,6 +135,9 @@ UsageDeck v2.0.0 keeps full compatibility with v1.x data directories:
 usagedeck.exe --demo
 usagedeck.exe --dump
 usagedeck.exe --import-old-data "%APPDATA%\UsageDeck\data"
+usagedeck.exe --backup-now
+usagedeck.exe --list-backups
+usagedeck.exe --restore-backup <id>
 ```
 
 - `--demo` — launches the taskbar strip and flyout with realistic sample data across providers.
@@ -91,6 +145,11 @@ usagedeck.exe --import-old-data "%APPDATA%\UsageDeck\data"
   exits.
 - `--import-old-data <dir>` — one-time migration from UsageDeck 1.0.x (`%APPDATA%\UsageDeck\data`),
   moving OpenCode keys into Windows Credential Manager without printing secrets.
+- `--backup-now` — makes a backup and prints its id.
+- `--list-backups` — prints one line per backup, newest first: id, date, reason, version of the
+  data, number of files and of API keys.
+- `--restore-backup <id>` — puts a backup back and prints the id of the backup that undoes it. Quit
+  UsageDeck first; it refuses while the app is running (exit code 3).
 
 ---
 
