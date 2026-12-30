@@ -131,6 +131,8 @@ struct UpdaterInner {
     api_backoff_until: Mutex<Option<Instant>>,
     pause_auto_install: Arc<AtomicBool>,
     installing: AtomicBool,
+    /// Install was clicked while an automatic install was under way.
+    clicked: AtomicBool,
     current_version: Version,
     dev_build: bool,
     cmd_tx: UnboundedSender<UpdaterCmd>,
@@ -270,6 +272,8 @@ impl UpdaterInner {
         let decision = self.auto_install_decision();
         self.decided(&decision);
         if matches!(decision, AutoInstall::Install { .. }) {
+            // Only a click from here on is about this install, not one that a restart blocked.
+            self.clicked.store(false, Ordering::SeqCst);
             if let Ok(Some(job)) = self.claim_install() {
                 // On success the app exits; a failure is already recorded on the state machine.
                 let _ = self.run_install(&job, true);
@@ -295,12 +299,12 @@ impl UpdaterInner {
     /// False when an install is already under way.
     fn block_installs(&self) -> bool {
         self.installing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
     fn unblock_installs(&self) {
-        self.installing.store(false, Ordering::Release);
+        self.installing.store(false, Ordering::SeqCst);
     }
 
     /// Back up, start the installer and exit. Blocks for the backup, so never on the UI thread.
@@ -317,7 +321,11 @@ impl UpdaterInner {
         // Settings may have been opened, or updates paused, while the backup ran.
         if automatic && !matches!(self.auto_install_decision(), AutoInstall::Install { .. }) {
             self.unblock_installs();
-            return Ok(());
+            // Unless Install was clicked there in the meantime. That click either finds the install
+            // free again and does it itself, or is seen here.
+            if !(self.clicked.swap(false, Ordering::SeqCst) && self.block_installs()) {
+                return Ok(());
+            }
         }
         let installer = &job.installer;
         if let Err(e) = (self.launch_installer)(installer) {
@@ -511,7 +519,13 @@ impl UpdaterHandle {
     /// thread. `Err` when no update is ready. An installer that does not start is looked at again
     /// with a manual check, which downloads it anew if the file is gone or damaged.
     pub fn install_now(&self) -> Result<(), String> {
-        let Some(job) = self.inner.claim_install()? else {
+        let mut job = self.inner.claim_install()?;
+        if job.is_none() {
+            // An automatic install can still back out, so it has to know. It may just have done so.
+            self.inner.clicked.store(true, Ordering::SeqCst);
+            job = self.inner.claim_install()?;
+        }
+        let Some(job) = job else {
             return Ok(());
         };
         log::info!("installing {} on request", job.version);
@@ -581,6 +595,7 @@ pub fn start_updater_with_options(options: UpdaterOptions) -> UpdaterHandle {
         api_backoff_until: Mutex::new(None),
         pause_auto_install: options.pause_auto_install,
         installing: AtomicBool::new(false),
+        clicked: AtomicBool::new(false),
         current_version: parsed_version,
         dev_build: options.dev_build,
         cmd_tx,
@@ -1022,6 +1037,7 @@ mod tests {
             api_backoff_until: Mutex::new(None),
             pause_auto_install,
             installing: AtomicBool::new(false),
+            clicked: AtomicBool::new(false),
             current_version: v(2, 0, 0),
             dev_build,
             cmd_tx,
@@ -1191,6 +1207,52 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
         assert!(matches!(inner.status().phase, Phase::Ready { .. }));
         assert!(inner.block_installs(), "a later click can still install");
+    }
+
+    /// A [`ready_inner`] whose user does `action` while the backup of the first install runs.
+    fn ready_with_user(
+        action: impl Fn(&UpdaterHandle) + Send + Sync + 'static,
+    ) -> (UpdaterHandle, mpsc::UnboundedReceiver<UpdaterCmd>, Events) {
+        let (mut inner, rx, _hold, events) = ready_inner(Ok(()), true);
+        let user: Arc<Mutex<Option<UpdaterHandle>>> = Arc::default();
+        let slot = Arc::clone(&user);
+        inner.before_install = Some(Arc::new(move |_| {
+            if let Some(handle) = slot.lock().unwrap().take() {
+                action(&handle);
+            }
+            Ok(())
+        }));
+        let handle = UpdaterHandle {
+            inner: Arc::new(inner),
+        };
+        *user.lock().unwrap() = Some(handle.clone());
+        (handle, rx, events)
+    }
+
+    #[test]
+    fn a_click_during_an_automatic_install_that_backs_out_still_installs() {
+        let (handle, _rx, events) = ready_with_user(|handle| {
+            handle.set_pause_auto_install(true);
+            handle.install_now().unwrap();
+        });
+        handle.inner.poll_auto_install();
+        assert_eq!(wait_for(&events, 2), ["start setup.exe", "exit"]);
+        assert!(!handle.block_installs(), "one installer, not two");
+    }
+
+    #[test]
+    fn a_click_that_a_restart_blocked_is_not_remembered() {
+        let (handle, _rx, events) = ready_with_user(|handle| handle.set_pause_auto_install(true));
+        // The restart did not work out, so the app runs on.
+        assert!(handle.block_installs());
+        handle.install_now().unwrap();
+        handle.unblock_installs();
+
+        handle.inner.poll_auto_install();
+        assert!(events.lock().unwrap().is_empty(), "Settings is open");
+        assert!(matches!(handle.inner.status().phase, Phase::Ready { .. }));
+        handle.install_now().unwrap();
+        assert_eq!(wait_for(&events, 2), ["start setup.exe", "exit"]);
     }
 
     #[test]
