@@ -88,6 +88,10 @@ const HOVER_OPEN_DELAY_MS: u32 = 1000;
 const HOVER_DISMISS_GRACE: Duration = Duration::from_millis(260);
 const TOAST_DURATION_MS: u64 = 2400;
 const EARLY_RESET_TOAST_MS: u64 = 4200;
+/// Long enough to read two sentences about backups or paused updates.
+const STARTUP_NOTICE_MS: u64 = 9000;
+/// How long a startup notice waits for the strip before it shows without one.
+const STARTUP_NOTICE_WAIT: Duration = Duration::from_secs(5);
 const HIDE_CARD_ANIM_MS: f32 = 200.0;
 const STRIP_FADE_IN_MS: f32 = 180.0;
 const STRIP_FADE_OUT_MS: f32 = 140.0;
@@ -171,6 +175,10 @@ struct AppState {
     hide_card_anim: Option<HideCardAnim>,
     anim_timer_running: bool,
     toast: Option<ToastNotice>,
+    /// What the startup check has to tell the user, and since when it waits to be shown.
+    startup_notice: Option<(String, Instant)>,
+    /// Whether the context menu last shown offered to install an update.
+    menu_offers_install: bool,
     update_flash_pending: bool,
     update_flash_started_at: Option<Instant>,
     last_status_log: Option<String>,
@@ -1035,6 +1043,35 @@ fn tick_animations_ui() {
     }
 }
 
+/// Show what the startup check has to say, once there is a strip to show it above. With the strip
+/// hidden it still shows after [`STARTUP_NOTICE_WAIT`].
+fn show_startup_notice_ui() {
+    let shown = try_with_state(|s| {
+        let waited = match &s.startup_notice {
+            Some((_, since)) => since.elapsed() >= STARTUP_NOTICE_WAIT,
+            None => return false,
+        };
+        if s.toast.is_some() || s.metrics.is_none() || !(s.strip_visible || waited) {
+            return false;
+        }
+        let Some((text, _)) = s.startup_notice.take() else {
+            return false;
+        };
+        s.toast = Some(ToastNotice {
+            text,
+            anchor: None,
+            started_at: Instant::now(),
+            duration_ms: STARTUP_NOTICE_MS,
+        });
+        update_active_tooltip(s);
+        true
+    })
+    .unwrap_or(false);
+    if shown {
+        sync_anim_timer_ui();
+    }
+}
+
 fn sync_and_paint_strip_ui() {
     let op = try_with_state(|state| -> StripWindowOp {
         // Keep auto-updater pause flag synchronized with the native Settings window open state.
@@ -1466,6 +1503,7 @@ unsafe extern "system" fn strip_wnd_proc(
     match msg {
         WM_TIMER if wparam.0 == TIMER_SYNC_ID => {
             sync_and_paint_strip_ui();
+            show_startup_notice_ui();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_ANIM_ID => {
@@ -2589,6 +2627,7 @@ fn show_pill_context_menu(pill_idx: usize, override_anchor: Option<MenuAnchor>) 
         let (snapshot, _) = s.shared.get();
         let item = snapshot.items.get(pill_idx)?;
         let ready = s.updater.ready_version();
+        s.menu_offers_install = ready.is_some();
         let items = build_provider_menu_items(item, snapshot.updated_at_ms, ready.as_deref());
         let metrics = s.metrics.or_else(query_taskbar);
         let (dpi, theme, pill_anchor_rect, anchor) = if let Some(m) = metrics {
@@ -2644,6 +2683,7 @@ fn show_system_context_menu(override_anchor: Option<MenuAnchor>) {
         clear_hover_card_state(s);
         let (snapshot, _) = s.shared.get();
         let ready = s.updater.ready_version();
+        s.menu_offers_install = ready.is_some();
         let items = build_system_menu_items(ready.as_deref());
         let metrics = s.metrics.or_else(query_taskbar);
         let (dpi, theme, sys_anchor_rect, anchor) = if let Some(m) = metrics {
@@ -2699,6 +2739,7 @@ fn show_tray_context_menu(pt: POINT) {
         clear_hover_card_state(s);
         let (snapshot, _) = s.shared.get();
         let ready = s.updater.ready_version();
+        s.menu_offers_install = ready.is_some();
         let items = build_tray_menu_items(ready.as_deref());
         let metrics = s.metrics.or_else(query_taskbar);
         let (dpi, theme) = match metrics {
@@ -2793,8 +2834,10 @@ fn dispatch_context_menu_action(action: ContextMenuAction, anchor: Option<RECT>)
             copy_diagnostics_from_menu(anchor);
         }
         ContextMenuAction::CheckOrInstallUpdate => {
-            if let Some(updater) = try_with_state(|s| s.updater.clone()) {
-                if updater.ready_version().is_some() {
+            let clicked = try_with_state(|s| (s.updater.clone(), s.menu_offers_install));
+            if let Some((updater, offered)) = clicked {
+                // An update can become ready while the menu still says "Check for updates".
+                if offered && updater.ready_version().is_some() {
                     if let Err(e) = updater.install_now() {
                         log::warn!("install_now from context menu failed: {e}");
                         let _ = updater.check_now();
@@ -2823,6 +2866,7 @@ pub fn run_ui(
     demo: bool,
     open_settings_on_start: bool,
     just_updated: bool,
+    startup_notice: Option<String>,
 ) -> Result<()> {
     let renderer = Renderer::new()?;
     let tooltip = TooltipWindow::new().ok();
@@ -2912,6 +2956,8 @@ pub fn run_ui(
                 hide_card_anim: None,
                 anim_timer_running: false,
                 toast: None,
+                startup_notice: startup_notice.map(|text| (text, Instant::now())),
+                menu_offers_install: false,
                 update_flash_pending: just_updated,
                 update_flash_started_at: None,
                 last_status_log: None,

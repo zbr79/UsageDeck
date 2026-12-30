@@ -25,16 +25,18 @@ mod window;
 use poller::SharedSnapshot;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 use usagedeck_core::store::{CredentialVault, Store};
 use usagedeck_core::{crash, default_data_dir, default_log_dir};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+/// How long a restarted UsageDeck waits for the one that started it.
+const AFTER_EXIT_WAIT: Duration = Duration::from_secs(15);
 
 fn show_fatal_dialog(msg: &str) {
     let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
@@ -53,7 +55,7 @@ fn main() {
     crash::install(default_log_dir());
     let _ = logging::init();
 
-    // Headless CLI modes (`--import-old-data`, `--dump`, `--pace`, `--fullscreen-probe`).
+    // Headless CLI modes, listed in `cli.rs`.
     if let Some(code) = cli::try_run() {
         std::process::exit(code);
     }
@@ -62,42 +64,49 @@ fn main() {
     let demo = cli::wants_demo(&args);
     let open_settings_on_start = cli::wants_settings(&args);
     let explicit_updated = cli::wants_updated(&args);
-    let just_updated = detect_just_updated(
+    log::info!(
+        "UsageDeck v{} starting (demo={demo}, settings={open_settings_on_start})",
+        env!("CARGO_PKG_VERSION")
+    );
+    if let Some(pid) = cli::after_exit_pid(&args) {
+        if !safety::wait_for_exit(pid, AFTER_EXIT_WAIT) {
+            log::warn!("the UsageDeck that restarted itself is still running");
+        }
+    }
+
+    // Single-instance guard so launching twice doesn't stack two strips on the taskbar. Also what
+    // allows the safety step to touch the data folder: until here, nothing has.
+    let Some(instance) = safety::InstanceLock::acquire() else {
+        log::info!("another UsageDeck instance is already running; exiting");
+        return;
+    };
+
+    // SAFETY: enable PerMonitorV2 DPI awareness and STA COM before creating any HWND, including
+    // the message boxes of the safety step.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    // Back up, restore, or pause updates before anything else opens the data folder.
+    let startup = safety::run_startup(demo);
+    let version_changed = detect_just_updated(
         default_data_dir().as_deref(),
         env!("CARGO_PKG_VERSION"),
         explicit_updated,
+        startup.record_version,
     );
+    let just_updated = version_changed && !startup.went_back;
     log::info!(
-        "UsageDeck v{} starting (demo={demo}, settings={open_settings_on_start}, updated={just_updated})",
-        env!("CARGO_PKG_VERSION")
+        "startup check done (updated={just_updated}, went back={}, updates paused={})",
+        startup.went_back,
+        safety::update_hold().is_some()
     );
-
-    // Single-instance guard so launching twice doesn't stack two strips on the taskbar.
-    // SAFETY: named local mutex held for the lifetime of the process.
-    let mutex_handle = unsafe {
-        match CreateMutexW(None, true, w!("Local\\UsageDeckTaskbarSingleton")) {
-            Ok(h) => {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
-                    log::info!("another UsageDeck instance is already running; exiting");
-                    let _ = CloseHandle(h);
-                    return;
-                }
-                Some(h)
-            }
-            Err(_) => None,
-        }
-    };
 
     // Sync Windows autostart registry entry with saved setting (skipped in dev/cargo builds).
     if let Some(dir) = default_data_dir() {
         let store = Store::new(dir, Box::new(CredentialVault));
         autostart::set_start_at_login(store.get_settings().start_at_login);
-    }
-
-    // SAFETY: enable PerMonitorV2 DPI awareness and STA COM before creating any HWND.
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
     // Start the pure-Rust background auto-updater; downloads silently in the background and pauses
@@ -107,8 +116,10 @@ fn main() {
     let updater_handle = updater::start_updater_with_options(updater::UpdaterOptions {
         pause_auto_install: pause_flag,
         on_update_starting: None,
+        before_install: Some(Arc::new(safety::back_up_before_update)),
         on_status_change: Some(Arc::new(move |status| {
-            let text = format_update_status(status);
+            let paused = safety::update_hold().is_some();
+            let text = format_update_status(status, paused);
             let checking = matches!(
                 status.phase,
                 updater::Phase::Checking | updater::Phase::Downloading { .. }
@@ -132,13 +143,14 @@ fn main() {
                 }
             };
             if phase_changed && !settings_dialog::is_settings_open() {
-                if let Some(toast) = toast_for_update_phase(status) {
+                if let Some(toast) = toast_for_update_phase(status, paused) {
                     window::post_toast_from_any_thread(toast);
                 }
             }
         })),
         ..Default::default()
     });
+    safety::attach_updater(updater_handle.clone());
 
     let shared = SharedSnapshot::new(demo);
     if let Err(e) = window::run_ui(
@@ -147,6 +159,7 @@ fn main() {
         demo,
         open_settings_on_start,
         just_updated,
+        startup.notice,
     ) {
         log::error!("UsageDeck taskbar UI exited with error: {e}");
         show_fatal_dialog(&format!(
@@ -156,33 +169,29 @@ fn main() {
 
     updater_handle.stop();
 
-    // SAFETY: balance CoInitializeEx and release single-instance mutex.
+    // SAFETY: balances CoInitializeEx.
     unsafe {
         CoUninitialize();
-        if let Some(h) = mutex_handle {
-            let _ = CloseHandle(h);
-        }
     }
+    drop(instance);
 }
-
-const LAST_VERSION_FILE: &str = "last-version.txt";
 
 /// Return `true` when UsageDeck just launched after an update (explicit `--updated` flag,
 /// version change compared to `last-version.txt`, or upgrading from an older release that already
 /// wrote `settings.json` before `last-version.txt` existed), and persist `current_version`.
+///
+/// Without `record` nothing is read or written and only the flag counts: a demo, or a pause that
+/// could not be saved, must leave the version change for the next start to find.
 fn detect_just_updated(
     data_dir: Option<&std::path::Path>,
     current_version: &str,
     explicit_flag: bool,
+    record: bool,
 ) -> bool {
-    let Some(dir) = data_dir else {
+    let Some(dir) = data_dir.filter(|_| record) else {
         return explicit_flag;
     };
-    let ver_path = dir.join(LAST_VERSION_FILE);
-    let prev = std::fs::read_to_string(&ver_path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let prev = safety::read_last_version(dir);
 
     let updated = if explicit_flag {
         true
@@ -193,17 +202,22 @@ fn detect_just_updated(
     };
 
     if prev.as_deref() != Some(current_version) {
-        let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(&ver_path, current_version);
+        if let Err(e) = safety::write_last_version(dir, current_version) {
+            log::warn!("could not record the version that ran: {e}");
+        }
     }
     updated
 }
 
-fn format_update_status(status: &updater::UpdateStatus) -> String {
+/// `paused`: automatic updates are on hold, so only a click installs.
+fn format_update_status(status: &updater::UpdateStatus, paused: bool) -> String {
     match &status.phase {
         updater::Phase::Idle => format!("Version {}", status.current_version),
         updater::Phase::Checking => "Checking for updates…".to_string(),
         updater::Phase::Downloading { version } => format!("Downloading v{version}…"),
+        updater::Phase::Ready { version, .. } if paused => {
+            format!("Update v{version} ready — click Install to update")
+        }
         updater::Phase::Ready { version, .. } => {
             format!("Update v{version} ready — click Install or close Settings")
         }
@@ -213,7 +227,7 @@ fn format_update_status(status: &updater::UpdateStatus) -> String {
 }
 
 /// Format a brief taskbar toast for manual update-check phase transitions (when Settings is closed).
-fn toast_for_update_phase(status: &updater::UpdateStatus) -> Option<String> {
+fn toast_for_update_phase(status: &updater::UpdateStatus, paused: bool) -> Option<String> {
     match &status.phase {
         updater::Phase::Idle | updater::Phase::Checking => None,
         updater::Phase::Downloading { version } => Some(format!("Downloading update v{version}…")),
@@ -223,7 +237,13 @@ fn toast_for_update_phase(status: &updater::UpdateStatus) -> Option<String> {
             .last_check
             .as_ref()
             .is_some_and(|c| c.trigger == updater::Trigger::Manual)
-            .then(|| format!("Update v{version} ready — installing…")),
+            .then(|| {
+                if paused {
+                    format!("Update v{version} ready — install it from Settings")
+                } else {
+                    format!("Update v{version} ready — installing…")
+                }
+            }),
     }
 }
 
@@ -231,6 +251,7 @@ fn toast_for_update_phase(status: &updater::UpdateStatus) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use usagedeck_core::backup;
     use usagedeck_core::updater::status::LastCheck;
 
     #[test]
@@ -240,24 +261,31 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
 
         // Fresh install: no settings.json, no last-version.txt -> false, records version.
-        assert!(!detect_just_updated(Some(&tmp), "2.5.0", false));
+        assert!(!detect_just_updated(Some(&tmp), "2.5.0", false, true));
         assert_eq!(
-            std::fs::read_to_string(tmp.join(LAST_VERSION_FILE)).unwrap(),
+            std::fs::read_to_string(tmp.join(backup::LAST_VERSION_FILE)).unwrap(),
             "2.5.0"
         );
         // Normal restart on same version -> false.
-        assert!(!detect_just_updated(Some(&tmp), "2.5.0", false));
+        assert!(!detect_just_updated(Some(&tmp), "2.5.0", false, true));
         // Explicit --updated flag -> true.
-        assert!(detect_just_updated(Some(&tmp), "2.5.0", true));
+        assert!(detect_just_updated(Some(&tmp), "2.5.0", true, true));
         // Version bump -> true, then false on next restart.
-        assert!(detect_just_updated(Some(&tmp), "2.6.0", false));
-        assert!(!detect_just_updated(Some(&tmp), "2.6.0", false));
+        assert!(detect_just_updated(Some(&tmp), "2.6.0", false, true));
+        assert!(!detect_just_updated(Some(&tmp), "2.6.0", false, true));
 
         // Legacy upgrade (settings.json exists, last-version.txt missing) -> true.
-        let _ = std::fs::remove_file(tmp.join(LAST_VERSION_FILE));
+        let _ = std::fs::remove_file(tmp.join(backup::LAST_VERSION_FILE));
         std::fs::write(tmp.join("settings.json"), "{}").unwrap();
-        assert!(detect_just_updated(Some(&tmp), "2.5.0", false));
-        assert!(!detect_just_updated(Some(&tmp), "2.5.0", false));
+        assert!(detect_just_updated(Some(&tmp), "2.5.0", false, true));
+        assert!(!detect_just_updated(Some(&tmp), "2.5.0", false, true));
+
+        // A demo (or a pause that could not be saved) leaves the old version in the file, so the
+        // next normal start still sees the change.
+        assert!(!detect_just_updated(Some(&tmp), "2.6.0", false, false));
+        assert!(detect_just_updated(Some(&tmp), "2.6.0", true, false));
+        assert_eq!(safety::read_last_version(&tmp).as_deref(), Some("2.5.0"));
+        assert!(detect_just_updated(Some(&tmp), "2.6.0", false, true));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -275,65 +303,78 @@ mod tests {
                     latest_version: Some("2.16.12".into()),
                 }),
             };
+        let toast = |phase, trigger| toast_for_update_phase(&make(phase, trigger), false);
 
         assert_eq!(
-            toast_for_update_phase(&make(
-                updater::Phase::Idle,
-                Some(updater::Trigger::Background)
-            )),
+            toast(updater::Phase::Idle, Some(updater::Trigger::Background)),
             None
         );
         assert_eq!(
-            toast_for_update_phase(&make(
-                updater::Phase::Checking,
-                Some(updater::Trigger::Manual)
-            )),
+            toast(updater::Phase::Checking, Some(updater::Trigger::Manual)),
             None
         );
         assert_eq!(
-            toast_for_update_phase(&make(
+            toast(
                 updater::Phase::Downloading {
                     version: "2.16.13".into(),
                 },
                 None,
-            )),
+            ),
             Some("Downloading update v2.16.13…".into())
         );
         assert_eq!(
-            toast_for_update_phase(&make(
-                updater::Phase::UpToDate,
-                Some(updater::Trigger::Manual)
-            )),
+            toast(updater::Phase::UpToDate, Some(updater::Trigger::Manual)),
             Some("Up to date (v2.16.12)".into())
         );
         assert_eq!(
-            toast_for_update_phase(&make(
+            toast(
                 updater::Phase::Failed {
                     message: "offline".into(),
                 },
                 Some(updater::Trigger::Manual),
-            )),
+            ),
             Some("Update check failed: offline".into())
         );
         assert_eq!(
-            toast_for_update_phase(&make(
+            toast(
                 updater::Phase::Ready {
                     version: "2.16.13".into(),
                     installer: PathBuf::from("setup.exe"),
                 },
                 Some(updater::Trigger::Background),
-            )),
+            ),
             None
         );
         assert_eq!(
-            toast_for_update_phase(&make(
+            toast(
                 updater::Phase::Ready {
                     version: "2.16.13".into(),
                     installer: PathBuf::from("setup.exe"),
                 },
                 Some(updater::Trigger::Manual),
-            )),
+            ),
             Some("Update v2.16.13 ready — installing…".into())
+        );
+
+        // While updates are paused, nothing may claim or suggest that it installs by itself.
+        let ready = make(
+            updater::Phase::Ready {
+                version: "2.16.13".into(),
+                installer: PathBuf::from("setup.exe"),
+            },
+            Some(updater::Trigger::Manual),
+        );
+        assert_eq!(
+            toast_for_update_phase(&ready, true),
+            Some("Update v2.16.13 ready — install it from Settings".into())
+        );
+        assert_eq!(
+            format_update_status(&ready, true),
+            "Update v2.16.13 ready — click Install to update"
+        );
+        assert_eq!(
+            format_update_status(&ready, false),
+            "Update v2.16.13 ready — click Install or close Settings"
         );
     }
 }
