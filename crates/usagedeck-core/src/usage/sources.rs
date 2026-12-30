@@ -24,7 +24,11 @@ pub struct FileMark {
 /// Where a reader puts what it finds. The ledger implements it; tests use [`MemorySink`].
 pub trait ScanSink {
     fn now_ms(&self) -> i64;
-    /// How far `file` was read last time.
+    /// How many files there are in all, for "120 of 300 files" while a long history is read for
+    /// the first time. Call it before the first `done`; leaving it out only costs the "of 300".
+    fn found(&mut self, _files: usize) {}
+    /// How far `file` was read last time. Ask for every file there is, unchanged ones too: a mark
+    /// nobody asks for belongs to a file that is gone, and is dropped.
     fn mark(&self, file: &str) -> Option<FileMark>;
     fn push(&mut self, record: UsageRecord);
     /// `file` is read up to `mark`. The mark and everything pushed since the last `done` are saved
@@ -54,7 +58,8 @@ pub trait LogSource: Send + Sync {
     fn label(&self) -> &'static str;
     fn provider(&self) -> ProviderKind;
     /// Raise it when the same file would give other records than before: the ledger then reads the
-    /// source's files again, keeping what is no longer in any file.
+    /// source's files again, keeping what is no longer in any file. It finds the old counts of a
+    /// reply by its `key`, so keys must stay the same from version to version.
     fn version(&self) -> u32;
     /// The folders and databases it reads. None of them existing means the tool is not there.
     fn roots(&self) -> Vec<PathBuf>;
