@@ -14,6 +14,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Made-up version for the backup trip below. Has to be newer than the one in Cargo.toml.
+  TRIAL_VERSION: 3.0.0
+
 jobs:
   rust-windows:
     name: Rust build, lint & test (Windows)
@@ -262,3 +266,95 @@ jobs:
           if (Test-Path $key) { throw "Registry key $key still exists after /UNINSTALL /S" }
 
           Write-Host '/UNINSTALL /S verified: binary and Uninstall registry key removed'
+
+  trial-build:
+    name: Trial build of a made-up next version (never released)
+    # The same code with a higher version number, to update to and go back from in the job below.
+    # The number is changed in this checkout only. Nothing is committed, and the setup never leaves
+    # this run except as a short-lived artifact that says what it is.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Restore cargo registry and build
+        # Restore only: a build with a made-up version must not end up in a cache others use.
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Change the version in this checkout
+        shell: bash
+        run: |
+          lines="$(grep -c '^version = "' Cargo.toml || true)"
+          if [ "$lines" != 1 ]; then
+            echo "::error::Expected exactly one version line in Cargo.toml, found $lines"
+            exit 1
+          fi
+          sed -i "s/^version = \"[^\"]*\"/version = \"$TRIAL_VERSION\"/" Cargo.toml
+          grep "^version = \"$TRIAL_VERSION\"" Cargo.toml
+
+      - name: Build the trial setup
+        shell: bash
+        run: |
+          cargo build --release --bin usagedeck
+          USAGEDECK_EXE_PATH="$(cygpath -w "$PWD/target/release/usagedeck.exe")" \
+            cargo build --release --bin UsageDeck-Setup
+          mkdir trial
+          mv target/release/UsageDeck-Setup.exe trial/TRIAL-do-not-use.exe
+
+      - name: Upload the trial setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: TRIAL-not-a-release
+          path: trial/TRIAL-do-not-use.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  safety-trip:
+    name: Update, go back, get the data back (Windows)
+    # The whole trip with real installers: 2.16.13 -> this version -> the trial version, which ruins
+    # the data -> back to this version. See scripts/safety-trip.ps1.
+    needs: [rust-windows, trial-build]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download UsageDeck-Setup.exe artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: usagedeck-setup-win64
+          path: setup
+
+      - name: Download the trial setup
+        uses: actions/download-artifact@v4
+        with:
+          name: TRIAL-not-a-release
+          path: trial
+
+      - name: Backup trip
+        shell: pwsh
+        run: >
+          ./scripts/safety-trip.ps1
+          -NewSetup setup/UsageDeck-Setup.exe
+          -TrialSetup trial/TRIAL-do-not-use.exe
+          -TrialVersion $env:TRIAL_VERSION
+          -OutputDir trip-output
+
+      - name: Upload what a failed trip left behind
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-trip-evidence
+          # Only made-up accounts in there.
+          path: |
+            trip-output
+            !trip-output/**/*.exe
+          if-no-files-found: ignore
+          retention-days: 3
