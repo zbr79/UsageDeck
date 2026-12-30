@@ -20,8 +20,8 @@
 //! kept in `cursor_diag::CursorAttempt` for the diagnostics, without the token.
 
 use super::cursor_auth::{
-    claims, classify, decode_value, excerpt, session_cookie, token_id, try_web_after, StoredToken,
-    WebReason,
+    claims, classify, decode_value, excerpt, session_cookie, token_id, try_web_after, user_id,
+    StoredToken, WebReason,
 };
 use super::cursor_diag::{CursorAttempt, DbHow, DbRead, HttpAttempt, TokenInfo};
 use super::cursor_signin::{exe_candidates, is_safe_local_path, reuse_state};
@@ -838,9 +838,11 @@ static EVENTS: Mutex<Option<EventsRead>> = Mutex::new(None);
 
 /// The API bucket's spend this cycle and the models it went to, when the usage shows API usage.
 /// Read at most every `EVENTS_TTL`; a failed read keeps the last spend of the same cycle. None
-/// never fails the usage: the card then shows the percentages alone.
+/// never fails the usage: the card then shows the percentages alone. The events also go to the
+/// usage ledger in `ledger_dir`.
 async fn api_spend_for(
     http: &reqwest::Client,
+    ledger_dir: Option<&Path>,
     token: &str,
     usage_body: &[u8],
     usage: &CursorUsage,
@@ -863,7 +865,12 @@ async fn api_spend_for(
     }
     let cookie = session_cookie(token)?;
     let spend = match cycle_events(http, &cookie, cycle.start_ms, trace).await {
-        Ok(events) => api_spend(&events, &cycle),
+        Ok(events) => {
+            if let Some(dir) = ledger_dir {
+                keep_events(dir, token, &events);
+            }
+            api_spend(&events, &cycle)
+        }
         Err(()) => earlier.and_then(|(_, _, _, spend)| spend),
     };
     *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -871,10 +878,24 @@ async fn api_spend_for(
     spend
 }
 
+/// Count the events in the usage ledger. It writes to the disk, so the card does not wait for it.
+fn keep_events(ledger_dir: &Path, token: &str, events: &[UsageEvent]) {
+    let Some(sub) = claims(token).and_then(|c| c.sub) else {
+        return;
+    };
+    let Some(account) = user_id(&sub) else {
+        return;
+    };
+    let records = crate::usage::sources::cursor::records(account, events);
+    let dir = ledger_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::usage::ledger::shared(&dir).add(records));
+}
+
 /// The usage for `token`: the DashboardService first, then cursor.com when that refused a token
 /// that has not expired or answered without the usage. The error is the DashboardService's.
 async fn fetch_usage(
     http: &reqwest::Client,
+    ledger_dir: Option<&Path>,
     token: &str,
     label: Option<String>,
 ) -> (Result<CursorUsage, ProviderError>, Trace) {
@@ -899,7 +920,8 @@ async fn fetch_usage(
                 Ok(mut usage) => {
                     trace.auth_path = Some("api2");
                     trace.parse = Some("ok".into());
-                    usage.api_spend = api_spend_for(http, token, &body, &usage, &mut trace).await;
+                    usage.api_spend =
+                        api_spend_for(http, ledger_dir, token, &body, &usage, &mut trace).await;
                     return (Ok(usage), trace);
                 }
                 Err(lacked) => {
@@ -929,7 +951,8 @@ async fn fetch_usage(
         Ok(mut usage) => {
             trace.auth_path = Some("cursor.com");
             trace.parse = Some("ok".into());
-            usage.api_spend = api_spend_for(http, token, &body, &usage, &mut trace).await;
+            usage.api_spend =
+                api_spend_for(http, ledger_dir, token, &body, &usage, &mut trace).await;
             (Ok(usage), trace)
         }
         Err(lacked) => {
@@ -1038,7 +1061,8 @@ async fn accounts_from(core: &Core, paths: &Paths, busy: Duration) -> Vec<Value>
                 load: Box::pin(async move {
                     CACHE
                         .get(&core.cache, &key, |_| async move {
-                            let (result, trace) = fetch_usage(&core.http, &token, label).await;
+                            let dir = Some(core.store.dir());
+                            let (result, trace) = fetch_usage(&core.http, dir, &token, label).await;
                             FETCH_FAILED.store(result.is_err(), Ordering::Relaxed);
                             let outcome = result.as_ref().map_or_else(|e| e.kind(), |_| "ok");
                             record(&sign, trace, outcome);
@@ -1428,7 +1452,7 @@ mod tests {
             return;
         };
         let (result, trace) =
-            fetch_usage(&reqwest::Client::new(), &token, sign.label.clone()).await;
+            fetch_usage(&reqwest::Client::new(), None, &token, sign.label.clone()).await;
         record(
             &sign,
             trace,

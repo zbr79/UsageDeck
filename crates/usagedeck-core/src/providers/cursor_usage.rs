@@ -9,6 +9,7 @@
 
 use super::cursor_auth::excerpt;
 use super::util::{number_or_null, string_or_null, to_iso};
+use crate::pricing::Tokens;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -241,11 +242,22 @@ pub fn cycle_of(usage_body: &[u8]) -> Option<Cycle> {
 }
 
 /// One usage event: one request, its model and what it took from the plan.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageEvent {
+    pub time_ms: Option<i64>,
     pub model: Option<String>,
     pub kind: Option<String>,
     pub charged_cents: f64,
+    /// Older requests, billed per request, have none.
+    pub tokens: Option<Tokens>,
+    /// What the tokens cost at the model's price (`tokenUsage.totalCents`), without Cursor's fee.
+    pub tokens_cents: f64,
+}
+
+impl UsageEvent {
+    pub fn is_errored(&self) -> bool {
+        self.kind.as_deref().is_some_and(|k| k.contains("ERRORED"))
+    }
 }
 
 /// One page of `POST cursor.com/api/dashboard/get-filtered-usage-events`.
@@ -291,17 +303,29 @@ pub fn events_page(body: &[u8]) -> Result<EventsPage, String> {
         }
         _ => return Err(format!("no usageEventsDisplay; {}", keys(&reply))),
     };
-    let events = events
-        .iter()
-        .map(|e| UsageEvent {
-            model: string_or_null(&e["model"]),
-            kind: string_or_null(&e["kind"]),
-            charged_cents: lenient_number(&e["chargedCents"])
-                .filter(|c| *c > 0.0)
-                .unwrap_or(0.0),
-        })
-        .collect();
+    let events = events.iter().map(usage_event).collect();
     Ok(EventsPage { total, events })
+}
+
+fn usage_event(e: &Value) -> UsageEvent {
+    let above_zero = |v: &Value| lenient_number(v).filter(|n| *n > 0.0).unwrap_or(0.0);
+    let used = &e["tokenUsage"];
+    let count = |field: &str| above_zero(&used[field]) as u64;
+    UsageEvent {
+        time_ms: lenient_number(&e["timestamp"]).map(|t| t as i64),
+        model: string_or_null(&e["model"]),
+        kind: string_or_null(&e["kind"]),
+        charged_cents: above_zero(&e["chargedCents"]),
+        // Cursor counts the cached part of the prompt apart from the input
+        tokens: used.is_object().then(|| Tokens {
+            input: count("inputTokens"),
+            output: count("outputTokens"),
+            cache_read: count("cacheReadTokens"),
+            cache_write_5m: count("cacheWriteTokens"),
+            cache_write_1h: 0,
+        }),
+        tokens_cents: above_zero(&used["totalCents"]),
+    }
 }
 
 /// Whether the pages read so far hold every event: `sent` came on the last page, `read` on all.
@@ -329,8 +353,7 @@ pub fn api_spend(events: &[UsageEvent], cycle: &Cycle) -> Option<ApiSpend> {
     let mut by_model: Vec<ModelSpend> = Vec::new();
     for event in events {
         let model = event.model.as_deref().unwrap_or("unknown");
-        let errored = event.kind.as_deref().is_some_and(|k| k.contains("ERRORED"));
-        if errored
+        if event.is_errored()
             || event.charged_cents <= 0.0
             || is_first_party(model, cycle.first_party.as_deref())
         {
@@ -635,8 +658,8 @@ mod tests {
         assert!(close(spend.spent_usd, 3.5723));
         let only_composer = UsageEvent {
             model: Some("composer-2".into()),
-            kind: None,
             charged_cents: 40.0,
+            ..UsageEvent::default()
         };
         assert_eq!(api_spend(&[only_composer], &cycle), None);
         assert_eq!(api_spend(&[], &cycle), None);

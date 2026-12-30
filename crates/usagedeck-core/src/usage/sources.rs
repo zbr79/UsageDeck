@@ -1,5 +1,10 @@
 //! The readers of each tool's local logs.
 
+mod antigravity;
+pub(crate) mod cursor;
+mod db;
+mod opencode;
+
 use super::UsageRecord;
 use crate::view::ProviderKind;
 use std::collections::BTreeMap;
@@ -65,7 +70,10 @@ pub trait LogSource: Send + Sync {
 
 /// Every reader, in no particular order.
 pub fn all() -> Vec<Box<dyn LogSource>> {
-    Vec::new()
+    vec![
+        Box::new(opencode::OpenCode::new()),
+        Box::new(antigravity::Antigravity::new()),
+    ]
 }
 
 /// Collects records in memory.
