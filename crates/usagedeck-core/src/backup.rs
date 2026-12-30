@@ -21,6 +21,7 @@ use crate::providers::log_id;
 use crate::store::{write_file_atomic, KeyVault, ACCOUNTS_FILE, CURSOR_API_KEY_USER};
 use crate::updater::hold::HOLD_FILE;
 use crate::updater::release::Version;
+use crate::usage::ledger::{self, DAMAGED_PREFIX, LEDGER_FILE, LEDGER_JOURNAL};
 use crate::win::os_crypt::{dpapi_protect, dpapi_unprotect, volatile_zeroize};
 use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeDelta};
 use serde::{Deserialize, Serialize};
@@ -555,8 +556,12 @@ fn fill(
             if files.contains_key(&name) {
                 continue;
             }
-            let read = read_if_there(&native(data_dir, &path));
-            if let Some(bytes) = read.map_err(|e| with_context(&path, e))? {
+            let read = if same_file(&path, LEDGER_FILE) {
+                read_ledger(data_dir)
+            } else {
+                read_if_there(&native(data_dir, &path)).map_err(|e| with_context(&path, e))?
+            };
+            if let Some(bytes) = read {
                 write_new(&native(&data, &path), &bytes).map_err(|e| with_context(&path, e))?;
                 files.insert(name, Entry::of(&path, &bytes));
                 copied = true;
@@ -590,6 +595,19 @@ fn fill(
         )));
     }
     Ok(manifest)
+}
+
+/// The usage ledger is a database that a scan may be writing to, so it is read as of one moment.
+/// When that is not possible it is left out: a backup of everything else without it is worth more
+/// than none, and half a database is worth nothing.
+fn read_ledger(data_dir: &Path) -> Option<Vec<u8>> {
+    match ledger::whole_copy(&data_dir.join(LEDGER_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            log::warn!("backup: {LEDGER_FILE} is left out: {e}");
+            None
+        }
+    }
 }
 
 /// Give a finished backup its real name. Windows refuses to rename a folder while anything (a
@@ -853,6 +871,7 @@ fn restore_with(
     };
     let undo = create_with(data_dir, root, vault, &request, &plan)?;
     let before = read_manifest(&undo.path)?;
+    clear_the_way_for_ledger(data_dir, &target, &before)?;
 
     if let Err(e) = switch_files(data_dir, &restored.path, &target, &before, OnError::Stop) {
         log::warn!("restore of {id} failed, putting the previous state back: {e}");
@@ -891,6 +910,25 @@ fn restore_with(
         keys_restored,
         keys_failed,
     })
+}
+
+/// The usage ledger is the one file an undo backup can be missing. It must not be replaced then: it
+/// would be gone for good. Otherwise a write to it that a crash cut short is settled in the undo
+/// backup, and its leftovers must not be applied to the ledger that takes its place.
+fn clear_the_way_for_ledger(
+    data_dir: &Path,
+    target: &Manifest,
+    before: &Manifest,
+) -> Result<(), BackupError> {
+    let file = data_dir.join(LEDGER_FILE);
+    let has_ledger = |m: &Manifest| m.files.iter().any(|f| same_file(&f.path, LEDGER_FILE));
+    if has_ledger(before) || !file.try_exists()? {
+        ledger::remove_journal(&file).map_err(|e| with_context(LEDGER_JOURNAL, e))?;
+    } else if has_ledger(target) {
+        let why = format!("{LEDGER_FILE} is in use and could not be saved first");
+        return Err(io::Error::other(why).into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1026,7 +1064,8 @@ fn restore_keys(vault: &dyn KeyVault, keys: &[SavedKey], undo: &[SavedKey]) -> (
 // ---- files, names and versions --------------------------------------------------------------
 
 /// Every file below `dir` a backup holds, relative with `/`: no links, no leftover temp files,
-/// not the update hold. A folder that does not exist is empty.
+/// not the update hold, and of the usage ledger only the ledger itself. A folder that does not
+/// exist is empty.
 fn walk(dir: &Path) -> io::Result<Vec<String>> {
     let mut files = Vec::new();
     let mut folders = vec![String::new()];
@@ -1050,13 +1089,23 @@ fn walk(dir: &Path) -> io::Result<Vec<String>> {
                 log::warn!("backup: {path:?} is not a regular file, left out");
             } else if kind.is_dir() {
                 folders.push(path);
-            } else if !path.to_ascii_lowercase().ends_with(".tmp") && !same_file(&path, HOLD_FILE) {
+            } else if !is_left_out(&path) {
                 files.push(path);
             }
         }
     }
     files.sort();
     Ok(files)
+}
+
+/// Leftovers and files that must not travel. SQLite's undo log belongs to one moment of the ledger,
+/// and a ledger that was moved aside is damaged: ten copies of it would only take up space.
+fn is_left_out(path: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    name.ends_with(".tmp")
+        || name.starts_with(DAMAGED_PREFIX)
+        || same_file(path, LEDGER_JOURNAL)
+        || same_file(path, HOLD_FILE)
 }
 
 /// `relative` (with `/`) below `dir`.
