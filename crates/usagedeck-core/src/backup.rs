@@ -64,6 +64,10 @@ pub enum BackupError {
     NotFound(String),
     #[error("credential store error: {0}")]
     Vault(String),
+    /// A restore failed and so did putting the previous state back. The data folder is a mix of
+    /// both; the previous state is complete in the backup `undo`.
+    #[error("{why}. The data from before is saved in the backup {undo}")]
+    HalfRestored { undo: String, why: String },
 }
 
 /// Why a backup was made.
@@ -233,7 +237,8 @@ pub fn best_for_downgrade(backups: &[Backup], current: Version) -> Option<&Backu
 /// Put `id` back: verify it, back up the current state ([`Trigger::BeforeRestore`]), replace the
 /// data files and keys. Files the backup does not have are removed (they are in the undo backup).
 /// `last-version.txt` and `update-hold.json` are left alone. If replacing fails halfway, the state
-/// from before is put back and the error returned.
+/// from before is put back and the error returned; only [`BackupError::HalfRestored`] means that
+/// the data was changed.
 pub fn restore(
     data_dir: &Path,
     root: &Path,
@@ -856,11 +861,10 @@ fn restore_with(
                 Ok(()) => e,
                 Err(second) => {
                     log::warn!("restore of {id}: the previous state is incomplete: {second}");
-                    BackupError::Io(io::Error::other(format!(
-                        "{e}; putting the previous state back failed too: {second}. \
-                         It is saved in the backup {}",
-                        undo.id
-                    )))
+                    BackupError::HalfRestored {
+                        undo: undo.id,
+                        why: format!("{e}; putting the previous state back failed too: {second}"),
+                    }
                 }
             },
         );

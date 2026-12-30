@@ -50,7 +50,8 @@ const BACKUP_FAILED: &str =
     "Your data could not be backed up. You can try again in Settings > General > Backups.";
 const RESTORE_FAILED: &str = "UsageDeck could not put your data back. Nothing was changed: your \
      data is as it was before you tried.\n\nYou can try again in Settings > General > Backups.";
-const RESTORE_CRASHED: &str = "UsageDeck could not finish putting your data back.\n\nIf something \
+const RESTORE_UNFINISHED: &str =
+    "UsageDeck could not finish putting your data back.\n\nIf something \
      looks wrong, open Settings > General > Backups and restore the newest backup.";
 const NO_FOLDERS: &str = "Windows did not say where UsageDeck's data folder is";
 
@@ -227,15 +228,23 @@ trait Host {
 enum RestoreFailure {
     /// The restore reported an error, which means the data is as it was.
     Refused(String),
-    /// The restore panicked, so how far it got is unknown.
-    Crashed,
+    /// It stopped halfway, or panicked, so the data may be a mix of old and new.
+    Unfinished(String),
+}
+
+impl From<&BackupError> for RestoreFailure {
+    fn from(e: &BackupError) -> Self {
+        match e {
+            BackupError::HalfRestored { .. } => Self::Unfinished(describe(e)),
+            _ => Self::Refused(describe(e)),
+        }
+    }
 }
 
 impl fmt::Display for RestoreFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(why) => f.write_str(why),
-            Self::Crashed => f.write_str("the restore crashed"),
+            Self::Refused(why) | Self::Unfinished(why) => f.write_str(why),
         }
     }
 }
@@ -318,7 +327,7 @@ fn try_restore(host: &mut dyn Host, id: &str) -> Option<RestoreReport> {
             log::error!("restoring backup {id} failed: {e}");
             host.tell(match e {
                 RestoreFailure::Refused(_) => RESTORE_FAILED,
-                RestoreFailure::Crashed => RESTORE_CRASHED,
+                RestoreFailure::Unfinished(_) => RESTORE_UNFINISHED,
             });
             None
         }
@@ -637,8 +646,8 @@ impl Host for RealHost {
         catch_unwind(AssertUnwindSafe(|| {
             backup::restore(&self.data_dir, &self.root, &CredentialVault, id, VERSION)
         }))
-        .map_err(|_| RestoreFailure::Crashed)?
-        .map_err(|e| RestoreFailure::Refused(describe(&e)))
+        .map_err(|_| RestoreFailure::Unfinished("the restore crashed".into()))?
+        .map_err(|e| RestoreFailure::from(&e))
     }
 
     fn ask(&mut self, text: &str) -> bool {
@@ -896,6 +905,23 @@ mod tests {
     }
 
     #[test]
+    fn only_an_untouched_folder_is_called_unchanged() {
+        let half = BackupError::HalfRestored {
+            undo: "2026-12-30_14-05-12_v3.0.0".into(),
+            why: "settings.json: access denied".into(),
+        };
+        assert!(matches!(
+            RestoreFailure::from(&half),
+            RestoreFailure::Unfinished(why) if why.contains("2026-12-30_14-05-12_v3.0.0")
+        ));
+        let untouched = BackupError::Damaged("settings.json was changed".into());
+        assert!(matches!(
+            RestoreFailure::from(&untouched),
+            RestoreFailure::Refused(_)
+        ));
+    }
+
+    #[test]
     fn each_kind_of_start_does_exactly_what_it_should() {
         struct Case {
             name: &'static str,
@@ -1043,7 +1069,7 @@ mod tests {
                 name: "pending restore fails: a normal start, with its backup",
                 host: Fake {
                     request: Some("wanted".into()),
-                    restore: Err(RestoreFailure::Crashed),
+                    restore: Err(RestoreFailure::Unfinished("half".into())),
                     ..Fake::after(Some("2.16.13"))
                 },
                 events: &[
