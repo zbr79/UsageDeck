@@ -13,6 +13,7 @@ use super::util::{number_or_null, string_or_null, to_iso};
 use super::{
     collect_accounts, CachedProvider, FetchError, LiveAccount, ProviderError, TrackedAccount,
 };
+use crate::view::ProviderKind;
 use crate::win::os_crypt::{app_key, unseal, AppKey};
 use crate::Core;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -32,8 +33,9 @@ const XAI_AUTH_KEYS: [&str; 2] = [
     "https://accounts.x.ai/sign-in",
 ];
 
-static CACHE: LazyLock<CachedProvider<GrokUsage>> =
-    LazyLock::new(|| CachedProvider::new(SECTION, Duration::from_secs(30), None));
+static CACHE: LazyLock<CachedProvider<GrokUsage>> = LazyLock::new(|| {
+    CachedProvider::new(SECTION, Duration::from_secs(30), None).metered(ProviderKind::Grok)
+});
 
 /// Invalidate Grok's in-memory TTL cache so an explicit Refresh now fetches live data.
 pub fn clear_cache() {

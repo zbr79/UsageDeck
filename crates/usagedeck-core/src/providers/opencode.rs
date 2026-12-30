@@ -4,6 +4,7 @@
 
 use super::{parse_reply, CachedProvider, FetchError, ProviderError};
 use crate::store::{Account, OPENCODE_KEY_PREFIXES};
+use crate::view::ProviderKind;
 use crate::Core;
 use rusqlite::OpenFlags;
 use serde::{Deserialize, Serialize};
@@ -272,6 +273,7 @@ static CACHE: LazyLock<CachedProvider<OpenCodeUsage>> = LazyLock::new(|| {
         Duration::from_secs(10),
         Some(Duration::from_secs(15)),
     )
+    .metered(ProviderKind::OpenCode)
 });
 
 /// Invalidate OpenCode's in-memory TTL cache so an explicit Refresh now fetches live data.

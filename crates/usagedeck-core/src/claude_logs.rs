@@ -838,8 +838,11 @@ fn summarize(
 /// active account: only its fresh readings are recorded).
 pub fn pace_body(engine: &SpendEngine, dir: &Path, now: i64) -> Value {
     let spend = engine.spend(now);
-    let readings = history::load_all(&dir.join(HISTORY_FILE));
-    let claude: Vec<history::Reading> = readings.into_iter().filter(|r| r.p == "claude").collect();
+    let claude = history::load_provider(
+        &dir.join(HISTORY_FILE),
+        "claude",
+        now - history::PACE_SPAN_MS,
+    );
     let active = claude.last().map(|r| r.a.clone());
     // While another account was signed in, its spend is not this account's
     let others = active

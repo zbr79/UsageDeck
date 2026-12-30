@@ -7,6 +7,7 @@ use super::util::{number_or_null, string_or_null, to_iso};
 use super::{
     collect_accounts, parse_reply, CachedProvider, FetchError, LiveAccount, ProviderError,
 };
+use crate::view::ProviderKind;
 use crate::Core;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -341,8 +342,9 @@ fn read_codex_account() -> Option<CodexAccount> {
 
 // ---- fetch ----------------------------------------------------------------------------------
 
-static CACHE: LazyLock<CachedProvider<CodexUsage>> =
-    LazyLock::new(|| CachedProvider::new(SECTION, Duration::from_secs(30), None));
+static CACHE: LazyLock<CachedProvider<CodexUsage>> = LazyLock::new(|| {
+    CachedProvider::new(SECTION, Duration::from_secs(30), None).metered(ProviderKind::Codex)
+});
 
 /// Invalidate Codex's in-memory TTL cache so an explicit Refresh now fetches live data.
 pub fn clear_cache() {

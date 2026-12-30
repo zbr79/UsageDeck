@@ -7,7 +7,9 @@
 
 use crate::claude_logs::{self, ModelShare, ModelUsd};
 use crate::history;
-use crate::providers::antigravity::{AntigravitySetupIssue, AntigravityUsage};
+use crate::providers::antigravity::{
+    AntigravityQuotaGroup, AntigravitySetupIssue, AntigravityUsage,
+};
 use crate::providers::claude::{ClaudeScopedWindow, ClaudeUsage};
 use crate::providers::claude_resets::{ClaudeResetGroup, ClaudeResetKind, ClaudeResets};
 use crate::providers::codex::CodexUsage;
@@ -423,7 +425,7 @@ where
     Some(label)
 }
 
-fn bar_window_ms(key: &str) -> Option<i64> {
+pub(crate) fn bar_window_ms(key: &str) -> Option<i64> {
     match key {
         "fiveHour" | "rolling" => Some(5 * 3_600_000),
         "weekly" | "scoped" => Some(7 * 86_400_000),
@@ -956,6 +958,19 @@ fn opencode_account_title(settings: &Settings, email: &str) -> String {
     }
 }
 
+/// One of several accounts' name as its card on the strip shows it.
+pub(crate) fn account_title(
+    settings: &Settings,
+    provider: ProviderKind,
+    account_id: &str,
+    label: Option<&str>,
+) -> String {
+    match provider {
+        ProviderKind::OpenCode => opencode_account_title(settings, account_id),
+        _ => tracked_account_title(settings, provider, account_id, label, true),
+    }
+}
+
 fn hidden_bars_for(settings: &Settings, provider: ProviderKind) -> Vec<String> {
     settings
         .hidden_bars
@@ -964,7 +979,7 @@ fn hidden_bars_for(settings: &Settings, provider: ProviderKind) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn is_provider_enabled(settings: &Settings, wp: WidgetProvider) -> bool {
+pub(crate) fn is_provider_enabled(settings: &Settings, wp: WidgetProvider) -> bool {
     match wp {
         WidgetProvider::Claude => settings.claude_enabled,
         WidgetProvider::Cursor => settings.cursor_enabled,
@@ -1683,6 +1698,17 @@ fn build_cursor_items(
     )
 }
 
+/// Whether the first of Codex's two windows is a weekly one: some plans have no 5-hour limit.
+pub(crate) fn codex_primary_is_weekly(u: &CodexUsage, now_ms: i64) -> bool {
+    let has_weekly = u.weekly_used_percent.is_some() || u.weekly_reset_at.is_some();
+    u.limit_window_seconds.is_some_and(|s| s >= 86_400.0)
+        || (!has_weekly
+            && u.reset_at
+                .as_deref()
+                .and_then(parse_iso_ms)
+                .is_some_and(|ms| ms - now_ms > 24 * 60 * 60 * 1000))
+}
+
 fn build_codex_items(
     rows: &[Value],
     settings: &Settings,
@@ -1711,13 +1737,7 @@ fn build_codex_items(
 
         let has_five_hour = u.used_percent.is_some() || u.reset_at.is_some();
         let has_weekly = u.weekly_used_percent.is_some() || u.weekly_reset_at.is_some();
-        let primary_is_weekly = u.limit_window_seconds.is_some_and(|s| s >= 86_400.0)
-            || (!has_weekly
-                && u.reset_at
-                    .as_deref()
-                    .and_then(parse_iso_ms)
-                    .is_some_and(|ms| ms - now_ms > 24 * 60 * 60 * 1000));
-        let (primary_key, primary_label) = if primary_is_weekly {
+        let (primary_key, primary_label) = if codex_primary_is_weekly(&u, now_ms) {
             ("weekly", "Weekly")
         } else {
             ("fiveHour", "5h")
@@ -2058,17 +2078,9 @@ fn antigravity_setup_hover_details(issue: AntigravitySetupIssue) -> Vec<(String,
     }
 }
 
-/// Choose the primary 5h / weekly windows for Antigravity's taskbar strip and Settings row.
-///
-/// Antigravity splits quota across multiple model pools (`Gemini`, `Claude & GPT`, `Gemini 4 Argon`).
-/// Taking `max()` across every pool causes a saturated secondary pool (`Claude & GPT` at 100%)
-/// to override the main `Gemini` pool on the taskbar pill. Prefer the primary `Gemini` pool when
-/// present, falling back to the top-level aggregate when missing.
-fn antigravity_primary_windows(
-    u: &AntigravityUsage,
-) -> (Option<f64>, Option<String>, Option<f64>, Option<String>) {
-    let primary = u
-        .groups
+/// The model pool Antigravity's strip shows: the main Gemini one.
+pub(crate) fn antigravity_primary_group(u: &AntigravityUsage) -> Option<&AntigravityQuotaGroup> {
+    u.groups
         .iter()
         .find(|g| g.name.eq_ignore_ascii_case("gemini"))
         .or_else(|| {
@@ -2076,8 +2088,19 @@ fn antigravity_primary_windows(
                 let lower = g.name.to_ascii_lowercase();
                 lower.contains("gemini") && !lower.contains("argon")
             })
-        });
-    if let Some(g) = primary {
+        })
+}
+
+/// Choose the primary 5h / weekly windows for Antigravity's taskbar strip and Settings row.
+///
+/// Antigravity splits quota across multiple model pools (`Gemini`, `Claude & GPT`, `Gemini 4 Argon`).
+/// Taking `max()` across every pool causes a saturated secondary pool (`Claude & GPT` at 100%)
+/// to override the main `Gemini` pool on the taskbar pill. Prefer the primary `Gemini` pool when
+/// present, falling back to the top-level aggregate when missing.
+pub(crate) fn antigravity_primary_windows(
+    u: &AntigravityUsage,
+) -> (Option<f64>, Option<String>, Option<f64>, Option<String>) {
+    if let Some(g) = antigravity_primary_group(u) {
         let (five_pct, five_reset) =
             if g.five_hour_percent.is_some() || g.five_hour_resets_at.is_some() {
                 (g.five_hour_percent, g.five_hour_resets_at.clone())
@@ -4164,9 +4187,11 @@ pub async fn poll_settings_snapshot(core: &Core) -> SettingsSnapshot {
         })
         .collect();
 
-    let readings = history::load_all(&core.store.file(history::HISTORY_FILE));
-    let claude_hist: Vec<history::Reading> =
-        readings.into_iter().filter(|r| r.p == "claude").collect();
+    let claude_hist = history::load_provider(
+        &core.store.file(history::HISTORY_FILE),
+        "claude",
+        now_ms - history::PACE_SPAN_MS,
+    );
     let active_hist = claude_hist.last().map(|r| r.a.clone());
     let others = active_hist
         .as_deref()

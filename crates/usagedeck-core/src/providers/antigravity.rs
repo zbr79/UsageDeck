@@ -22,6 +22,7 @@ use super::cursor_auth::decode_value;
 use super::{
     collect_accounts, CachedProvider, FetchError, LiveAccount, ProviderError, TrackedAccount,
 };
+use crate::view::ProviderKind;
 use crate::Core;
 use base64::engine::general_purpose::{
     STANDARD as B64, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
@@ -74,6 +75,7 @@ static CACHE: LazyLock<CachedProvider<AntigravityUsage>> = LazyLock::new(|| {
         Duration::from_secs(60),
         Some(Duration::from_secs(60)),
     )
+    .metered(ProviderKind::Antigravity)
 });
 
 /// Actionable Antigravity setup state surfaced directly in the taskbar pill, hover card, and

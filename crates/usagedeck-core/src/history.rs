@@ -1,16 +1,20 @@
 //! Usage readings over time (`usage-history.jsonl` in the app data folder) and the pace maths on
 //! top of them: speed in %/h, even pace, and the projected time of hitting the limit.
 //!
-//! Generic per provider; only Claude writes readings for now. A reading holds the time, the
-//! provider, the hashed account id (`providers::log_id`, never an email) and each window's
-//! percentage and reset time. Kept 14 days; readings older than 24 h are thinned to one per 5 min.
+//! Every provider's live readings are recorded, from one place (`providers::CachedProvider`). A
+//! reading holds the time, the provider, the hashed account id (`providers::log_id`, never an
+//! email) and each window's percentage and reset time.
+//!
+//! Kept 90 days: every reading for 24 h, one per 5 min up to 14 days, one per hour after that. The
+//! readings around a reset and the highest one before it always stay. A reading that repeats the
+//! one before is not written each time (see [`append`]), so an idle account costs next to nothing.
 
 use crate::store::write_file_atomic;
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const HISTORY_FILE: &str = "usage-history.jsonl";
@@ -18,11 +22,21 @@ pub const HISTORY_FILE: &str = "usage-history.jsonl";
 pub const MINUTE_MS: i64 = 60_000;
 pub const HOUR_MS: i64 = 60 * MINUTE_MS;
 pub const DAY_MS: i64 = 24 * HOUR_MS;
-const KEEP_MS: i64 = 14 * DAY_MS;
+const KEEP_MS: i64 = 90 * DAY_MS;
 const FULL_DETAIL_MS: i64 = DAY_MS;
-const THIN_SLOT_MS: i64 = 5 * MINUTE_MS;
-/// How often an append also rewrites the file thinned.
+const FINE_DETAIL_MS: i64 = 14 * DAY_MS;
+const FINE_SLOT_MS: i64 = 5 * MINUTE_MS;
+const COARSE_SLOT_MS: i64 = HOUR_MS;
+/// How often an append also thins the file.
 const COMPACT_EVERY_MS: i64 = HOUR_MS;
+/// An unchanged reading is written again only after this long.
+const REPEAT_MS: i64 = 15 * MINUTE_MS;
+/// Claude's pace is measured over an even row of readings, so its normal one a minute all stay.
+/// Only the extra readings of a faster refresh are held back.
+const CLAUDE_REPEAT_MS: i64 = 55_000;
+const CLAUDE: &str = "claude";
+/// How far back the Claude pace and calibration look: this week, with room for the one before.
+pub const PACE_SPAN_MS: i64 = 14 * DAY_MS;
 
 pub const FIVE_HOUR: &str = "fiveHour";
 pub const WEEKLY: &str = "weekly";
@@ -47,72 +61,257 @@ pub struct Reading {
     pub w: BTreeMap<String, WindowReading>,
 }
 
-/// Last compaction time of this process (ms epoch); also serialises writers.
-static WRITE_LOCK: Mutex<Option<i64>> = Mutex::new(None);
+/// What this process last wrote to one file. The lock around it also serialises writers.
+#[derive(Default)]
+struct Writer {
+    last_compact: Option<i64>,
+    /// The newest line per provider and account.
+    last: HashMap<(String, String), LastLine>,
+}
 
-/// Append one reading; once an hour also rewrite the file thinned and pruned.
+struct LastLine {
+    written: Reading,
+    /// The newest reading that only repeated `written`, not in the file yet.
+    held: Option<Reading>,
+}
+
+static WRITERS: Mutex<Option<HashMap<PathBuf, Writer>>> = Mutex::new(None);
+
+/// Two readings that show the same: equal percentages and the same reset times. The reset time of
+/// an unused window moves on with the clock, so it does not count at 0 %.
+fn repeats(a: &Reading, b: &Reading) -> bool {
+    a.w.len() == b.w.len()
+        && a.w.iter().zip(&b.w).all(|((ka, wa), (kb, wb))| {
+            ka == kb
+                && wa.pct == wb.pct
+                && (wa.pct == 0.0
+                    || wa.resets_at == wb.resets_at
+                    || same_reset(parse_ms(&wa.resets_at), parse_ms(&wb.resets_at)))
+        })
+}
+
+/// Record one reading; once an hour also thin and prune the file.
+///
+/// A reading that repeats the last line is held back instead of written. It goes in just before the
+/// next change, so the file shows how long the old value stood; while nothing changes, one line per
+/// 15 minutes is written so a crash loses little.
 pub fn append(file: &Path, reading: &Reading, now: i64) {
-    let mut last_compact = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let line = match serde_json::to_string(reading) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let written = (|| -> std::io::Result<()> {
-        if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent)?;
+    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    let writer = writers
+        .get_or_insert_default()
+        .entry(file.to_path_buf())
+        .or_default();
+    let key = (reading.p.clone(), reading.a.clone());
+    let mut lines = String::new();
+    if let Some(last) = writer.last.get_mut(&key) {
+        if repeats(&last.written, reading) {
+            let every = if reading.p == CLAUDE {
+                CLAUDE_REPEAT_MS
+            } else {
+                REPEAT_MS
+            };
+            if (0..every).contains(&(reading.t - last.written.t)) {
+                last.held = Some(reading.clone());
+                return;
+            }
+        } else if let Some(held) = &last.held {
+            push_line(&mut lines, held);
         }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(file)?;
-        f.write_all(format!("{line}\n").as_bytes())
-    })();
-    if let Err(e) = written {
+    }
+    push_line(&mut lines, reading);
+    if let Err(e) = append_text(file, &lines) {
         log::warn!("usage history: append failed: {e}");
         return;
     }
-    if last_compact.is_none_or(|t| now - t >= COMPACT_EVERY_MS) {
-        *last_compact = Some(now);
-        let kept = thin(load_all(file), now);
-        let mut out = String::new();
-        for r in &kept {
-            if let Ok(s) = serde_json::to_string(r) {
-                out.push_str(&s);
-                out.push('\n');
-            }
-        }
-        if let Err(e) = write_file_atomic(file, out.as_bytes()) {
-            log::warn!("usage history: compaction failed: {e}");
-        }
+    writer.last.insert(
+        key,
+        LastLine {
+            written: reading.clone(),
+            held: None,
+        },
+    );
+    if writer
+        .last_compact
+        .is_none_or(|t| now - t >= COMPACT_EVERY_MS)
+    {
+        writer.last_compact = Some(now);
+        compact(file, now);
     }
+}
+
+fn push_line(out: &mut String, reading: &Reading) {
+    if let Ok(line) = serde_json::to_string(reading) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+fn append_text(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)?;
+    f.write_all(text.as_bytes())
+}
+
+/// Rewrite the file thinned, when that drops enough lines to be worth a write. A file that cannot
+/// be read now is left alone.
+fn compact(file: &Path, now: i64) {
+    let all = match read_file(file, |_| true) {
+        Ok(all) => all,
+        Err(e) => {
+            log::warn!("usage history: not thinned, it cannot be read: {e}");
+            return;
+        }
+    };
+    let before = all.len();
+    let kept = thin(all, now);
+    if before - kept.len() < (before / 50).max(20) {
+        return;
+    }
+    let mut out = String::new();
+    for r in &kept {
+        push_line(&mut out, r);
+    }
+    if let Err(e) = write_file_atomic(file, out.as_bytes()) {
+        log::warn!("usage history: compaction failed: {e}");
+    }
+}
+
+/// The readings of the lines `wanted` says yes to, oldest first. A damaged line is skipped.
+fn read_file(file: &Path, wanted: impl Fn(&str) -> bool) -> std::io::Result<Vec<Reading>> {
+    let bytes = std::fs::read(file)?;
+    let mut out: Vec<Reading> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|l| wanted(l))
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    out.sort_by_key(|r| r.t);
+    Ok(out)
 }
 
 /// Every parseable reading in the file, oldest first.
 pub fn load_all(file: &Path) -> Vec<Reading> {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
-    let mut out: Vec<Reading> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
-    out.sort_by_key(|r| r.t);
+    read_file(file, |_| true).unwrap_or_default()
+}
+
+/// One provider's readings since `since` (ms epoch), oldest first. Lines of other providers are
+/// skipped before they are parsed.
+pub fn load_provider(file: &Path, provider: &str, since: i64) -> Vec<Reading> {
+    let quoted = format!("\"{provider}\"");
+    let mut out = read_file(file, |l| l.contains(&quoted)).unwrap_or_default();
+    out.retain(|r| r.p == provider && r.t >= since);
     out
 }
 
-/// Drop readings older than 14 days; older than 24 h keep the first reading per 5-minute slot
-/// per provider and account.
+/// Whether two reset times (ms epoch) name the same window.
+fn same_reset(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= SAME_RESET_MS,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether the limit started over between two readings of one window: its reset time passed and
+/// another one took its place, or the percentage fell to half or less.
+///
+/// Stricter than [`current_segment`], which only has to be careful: a whole percentage that flickers
+/// by one, a rolling window that lets old use go, and the moving reset time of an unused window are
+/// no resets.
+pub fn started_over(prev: &Point, next: &Point) -> bool {
+    let ended = parse_ms(&prev.resets_at).is_some_and(|r| {
+        r <= next.t + MINUTE_MS && !same_reset(Some(r), parse_ms(&next.resets_at))
+    });
+    (ended && prev.pct > 0.0) || (prev.pct - next.pct > 1.0 && next.pct <= prev.pct / 2.0)
+}
+
+/// Drop readings older than 90 days; older than 24 h keep the first reading per 5 minutes, older
+/// than 14 days the first per hour, each per provider and account. The last reading before a reset,
+/// the first after it and the highest before it are kept too. Older than 24 h, readings in the
+/// middle of a stretch where nothing changed go: its two ends say the same.
 pub fn thin(mut readings: Vec<Reading>, now: i64) -> Vec<Reading> {
+    readings.retain(|r| r.t >= now - KEEP_MS);
     readings.sort_by_key(|r| r.t);
-    let mut slots: HashSet<(String, String, i64)> = HashSet::new();
+    let mut rows: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (i, r) in readings.iter().enumerate() {
+        rows.entry((&r.p, &r.a)).or_default().push(i);
+    }
+    let mut keep = vec![false; readings.len()];
+    for ((provider, _), row) in &rows {
+        for &i in &around_resets(&readings, row) {
+            keep[i] = true;
+        }
+        let mut slots: HashSet<i64> = HashSet::new();
+        for (n, &i) in row.iter().enumerate() {
+            let r = &readings[i];
+            let age = now - r.t;
+            if age <= FULL_DETAIL_MS {
+                keep[i] = true;
+                continue;
+            }
+            // `other_account_spans` reads whose turn it was from Claude's repeats
+            let flat = (*provider != CLAUDE || age > FINE_DETAIL_MS)
+                && n > 0
+                && row.get(n + 1).is_some_and(|&next| {
+                    repeats(&readings[row[n - 1]], r) && repeats(r, &readings[next])
+                });
+            if flat {
+                continue;
+            }
+            let (slot, width) = if age <= FINE_DETAIL_MS {
+                (r.t.div_euclid(FINE_SLOT_MS), FINE_SLOT_MS)
+            } else {
+                (r.t.div_euclid(COARSE_SLOT_MS), COARSE_SLOT_MS)
+            };
+            keep[i] |= slots.insert(slot * width + i64::from(width == COARSE_SLOT_MS));
+        }
+    }
+    let mut keep = keep.into_iter();
+    readings.retain(|_| keep.next().unwrap_or(true));
     readings
-        .into_iter()
-        .filter(|r| r.t >= now - KEEP_MS)
-        .filter(|r| {
-            r.t >= now - FULL_DETAIL_MS
-                || slots.insert((r.p.clone(), r.a.clone(), r.t.div_euclid(THIN_SLOT_MS)))
-        })
-        .collect()
+}
+
+/// The readings of one account (`row`: indexes, oldest first) that tell a reset: for every window
+/// the last one before it, the first one after it, and the highest one before it.
+fn around_resets(readings: &[Reading], row: &[usize]) -> Vec<usize> {
+    struct Seen {
+        last: (usize, Point),
+        highest: (usize, f64),
+    }
+    let mut windows: HashMap<&str, Seen> = HashMap::new();
+    let mut out = Vec::new();
+    for &i in row {
+        let r = &readings[i];
+        for (name, w) in &r.w {
+            let point = Point {
+                t: r.t,
+                pct: w.pct,
+                resets_at: w.resets_at.clone(),
+            };
+            let Some(seen) = windows.get_mut(name.as_str()) else {
+                windows.insert(
+                    name,
+                    Seen {
+                        highest: (i, point.pct),
+                        last: (i, point),
+                    },
+                );
+                continue;
+            };
+            if started_over(&seen.last.1, &point) {
+                out.extend([seen.last.0, seen.highest.0, i]);
+                seen.highest = (i, point.pct);
+            } else if point.pct > seen.highest.1 {
+                seen.highest = (i, point.pct);
+            }
+            seen.last = (i, point);
+        }
+    }
+    out
 }
 
 // ---- pace maths -------------------------------------------------------------------------------
@@ -164,12 +363,7 @@ pub fn current_segment(points: &[Point]) -> &[Point] {
     while start > 0 {
         let prev = &points[start - 1];
         let next = &points[start];
-        let same_reset = match (parse_ms(&prev.resets_at), reset) {
-            (Some(a), Some(b)) => (a - b).abs() <= SAME_RESET_MS,
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_reset || prev.pct > next.pct + DROP_PCT {
+        if !same_reset(parse_ms(&prev.resets_at), reset) || prev.pct > next.pct + DROP_PCT {
             break;
         }
         start -= 1;
@@ -239,6 +433,45 @@ pub fn window_pace(points: &[Point], now: i64, window_ms: i64) -> Option<WindowP
         resets_at: last.resets_at.clone(),
         state,
     })
+}
+
+/// Percent used at the next reset when it goes on as lately; more than 100 means the limit is
+/// reached before that. A 5-hour window uses the speed of the last hour ([`window_pace`]), a weekly
+/// one the average of the last day and a longer one of the last week: over those, an hour says
+/// nothing, and nights and pauses belong to it. None without enough readings or a direction.
+pub fn projected_pct(points: &[Point], now: i64, window_ms: i64) -> Option<f64> {
+    let last = points.last()?;
+    let left = parse_ms(&last.resets_at)? - now;
+    if left <= 0 {
+        return None;
+    }
+    if last.pct >= 100.0 {
+        return Some(last.pct);
+    }
+    let per_hour = if window_ms <= DAY_MS {
+        window_pace(points, now, window_ms)?.pct_per_hour?
+    } else {
+        let look_back = if window_ms <= 7 * DAY_MS {
+            DAY_MS
+        } else {
+            7 * DAY_MS
+        };
+        let start = points
+            .windows(2)
+            .rposition(|w| started_over(&w[0], &w[1]))
+            .map_or(0, |i| i + 1);
+        let current = &points[start..];
+        let from = current
+            .iter()
+            .rfind(|p| p.t <= now - look_back)
+            .or(current.first())?;
+        // a quarter of the time it is measured over, else one busy hour stands for a whole week
+        if now - from.t < look_back / 4 {
+            return None;
+        }
+        (last.pct - from.pct) / ((now - from.t) as f64 / HOUR_MS as f64)
+    };
+    (per_hour >= 0.0).then(|| last.pct + per_hour * left as f64 / HOUR_MS as f64)
 }
 
 /// The points of one window from readings (one provider and account, oldest first).
@@ -450,15 +683,210 @@ mod tests {
             rs.push(reading(NOW - m * MINUTE_MS, "aaaa"));
             rs.push(reading(NOW - m * MINUTE_MS, "bbbb"));
         }
-        rs.push(reading(NOW - 15 * DAY_MS, "aaaa"));
+        rs.push(reading(NOW - 91 * DAY_MS, "aaaa"));
         let kept = thin(rs, NOW);
+        assert!(kept.iter().all(|r| r.t >= NOW - 90 * DAY_MS));
         let recent = kept.iter().filter(|r| r.t >= NOW - DAY_MS).count();
         let older = kept.iter().filter(|r| r.t < NOW - DAY_MS).count();
         assert_eq!(recent, 2 * (24 * 60 + 1));
         // 24 h of one-per-minute readings -> about 288 five-minute slots per account
-        assert!((2 * 287..=2 * 289).contains(&older), "{older}");
-        assert!(kept.iter().all(|r| r.t >= NOW - 14 * DAY_MS));
+        assert!((2 * 287..=2 * 290).contains(&older), "{older}");
         assert!(kept.windows(2).all(|w| w[0].t <= w[1].t));
+    }
+
+    /// A reading of a weekly limit `mins` minutes before NOW.
+    fn weekly(p: &str, mins: i64, pct: f64, reset: i64) -> Reading {
+        let mut r = reading(NOW - mins * MINUTE_MS, "aaaa");
+        r.p = p.into();
+        r.w = BTreeMap::from([(
+            WEEKLY.to_string(),
+            WindowReading {
+                pct,
+                resets_at: iso(reset),
+            },
+        )]);
+        r
+    }
+
+    const DAY: i64 = 24 * 60;
+
+    #[test]
+    fn after_two_weeks_one_reading_an_hour_stays_and_nothing_after_90_days() {
+        // climbing all the time, every 5 minutes for 100 days, without a reset
+        let rs: Vec<Reading> = (0..100 * DAY / 5)
+            .map(|i| weekly("codex", i * 5, 90.0 - i as f64 / 1000.0, NOW + DAY_MS))
+            .collect();
+        let kept = thin(rs, NOW);
+        let between = |from: i64, to: i64| {
+            kept.iter()
+                .filter(|r| r.t < NOW - from * DAY_MS && r.t >= NOW - to * DAY_MS)
+                .count() as i64
+        };
+        assert_eq!(between(1, 14), 13 * 288);
+        assert!((75 * 24..=77 * 24).contains(&between(14, 90)));
+        assert_eq!(between(90, 101), 0);
+        // thinning what is already thin changes nothing
+        assert_eq!(thin(kept.clone(), NOW), kept);
+    }
+
+    #[test]
+    fn a_reset_and_the_highest_value_before_it_are_never_thinned_away() {
+        let old = 40 * DAY;
+        let ends = NOW - (old - 30) * MINUTE_MS;
+        let next = ends + 7 * DAY_MS;
+        // one hour, a reading a minute: up to 97 %, back to 96, then the reset, all in one slot
+        let mut rs: Vec<Reading> = (0..30)
+            .map(|m| {
+                let pct = if m == 20 { 97.0 } else { 90.0 + (m % 7) as f64 };
+                weekly("codex", old - m, pct, ends)
+            })
+            .collect();
+        rs.extend((30..60).map(|m| weekly("codex", old - m, (m - 30) as f64 / 10.0, next)));
+        let kept = thin(rs.clone(), NOW);
+        let has = |m: usize| kept.contains(&rs[m]);
+        assert!(has(20), "the highest");
+        assert!(has(29), "the last before the reset");
+        assert!(has(30), "the first after it");
+        assert!(kept.len() <= 6, "{}", kept.len());
+    }
+
+    #[test]
+    fn a_stretch_without_a_change_shrinks_to_its_ends_but_not_for_claudes_pace() {
+        let reset = NOW + DAY_MS;
+        let flat = |p: &str, from: i64| -> Vec<Reading> {
+            (0..100)
+                .map(|i| weekly(p, from - i * 15, 40.0, reset))
+                .collect()
+        };
+        let rs = flat("grok", 5 * DAY);
+        let kept = thin(rs.clone(), NOW);
+        assert_eq!(kept, [rs[0].clone(), rs[99].clone()]);
+        assert_eq!(thin(flat("claude", 5 * DAY), NOW).len(), 100);
+        assert_eq!(thin(flat("claude", 30 * DAY), NOW).len(), 2);
+    }
+
+    #[test]
+    fn a_limit_started_over_only_when_it_really_did() {
+        let p = |mins_ago: i64, pct: f64, reset: i64| pt(mins_ago, pct, reset);
+        let soon = NOW + HOUR_MS;
+        // the window ended between the readings, whatever the percentage does
+        let ended = NOW - 5 * MINUTE_MS;
+        assert!(started_over(
+            &p(10, 3.0, ended),
+            &p(0, 9.0, NOW + 5 * HOUR_MS)
+        ));
+        // a reset before its time
+        assert!(started_over(&p(10, 60.0, soon), &p(0, 0.0, soon + DAY_MS)));
+        assert!(started_over(&p(10, 60.0, soon), &p(0, 2.0, soon)));
+        // whole percents that flicker, and old use leaving a rolling window
+        assert!(!started_over(&p(10, 45.0, soon), &p(0, 44.0, soon)));
+        assert!(!started_over(
+            &p(10, 45.0, soon),
+            &p(0, 40.0, soon + 10 * MINUTE_MS)
+        ));
+        // an unused window's reset time moves on with the clock
+        let unused = |mins: i64| p(mins, 0.0, NOW - mins * MINUTE_MS + 5 * HOUR_MS);
+        assert!(!started_over(&unused(600), &unused(0)));
+    }
+
+    #[test]
+    fn unchanged_readings_are_held_back_until_the_next_change() {
+        let dir = std::env::temp_dir().join(format!("usagedeck-test-held-{}", std::process::id()));
+        let file = dir.join(HISTORY_FILE);
+        let _ = std::fs::remove_file(&file);
+        let reset = NOW + DAY_MS;
+        let write = |r: Reading| append(&file, &r, r.t);
+        // 41 minutes at 40 %, then 41 %
+        for m in (20..=60).rev() {
+            write(weekly("codex", m, 40.0, reset + m % 3));
+        }
+        write(weekly("codex", 19, 41.0, reset));
+        let ago = |r: &Reading| (NOW - r.t) / MINUTE_MS;
+        let lines: Vec<(i64, f64)> = load_all(&file)
+            .iter()
+            .map(|r| (ago(r), r.w[WEEKLY].pct))
+            .collect();
+        assert_eq!(
+            lines,
+            [(60, 40.0), (45, 40.0), (30, 40.0), (20, 40.0), (19, 41.0)]
+        );
+        // Claude's normal reading a minute is always written, the extra ones of a faster refresh
+        // only when they show something new
+        let claude = |secs: i64, pct: f64| {
+            let mut r = weekly("claude", 0, pct, reset);
+            r.t = NOW - secs * 1000;
+            write(r);
+        };
+        for secs in [600, 540, 510, 480, 450, 420] {
+            claude(secs, if secs == 420 { 8.0 } else { 7.0 });
+        }
+        let secs: Vec<i64> = load_provider(&file, "claude", 0)
+            .iter()
+            .map(|r| (NOW - r.t) / 1000)
+            .collect();
+        assert_eq!(secs, [600, 540, 480, 450, 420]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_line_costs_only_itself() {
+        let dir = std::env::temp_dir().join(format!("usagedeck-test-torn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(HISTORY_FILE);
+        let mut bytes = Vec::new();
+        for m in [3, 2] {
+            let line = serde_json::to_string(&weekly("grok", m, 1.0, NOW)).unwrap();
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.extend_from_slice(b"\n\xff\xfe{\"t\":1,\n");
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(load_all(&file).len(), 2);
+        assert_eq!(load_provider(&file, "grok", NOW - 2 * MINUTE_MS).len(), 1);
+        assert!(load_provider(&file, "claude", 0).is_empty());
+        // a file that cannot be read is not replaced by an empty one
+        compact(&dir, NOW);
+        assert!(dir.is_dir() && file.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projection_goes_on_as_lately() {
+        let week = 7 * DAY_MS;
+        let reset = NOW + 2 * DAY_MS;
+        // 5-hour windows: the speed of the last hour, like the pace
+        let five = climb(50.0, 10.0, NOW + 2 * HOUR_MS);
+        assert!((projected_pct(&five, NOW, 5 * HOUR_MS).unwrap() - 70.0).abs() < 1e-9);
+        // weekly: 12 points in the last day, whatever came before
+        let weekly = vec![
+            pt(3 * DAY, 10.0, reset),
+            pt(DAY, 40.0, reset),
+            pt(60, 52.0, reset),
+            pt(0, 52.0, reset),
+        ];
+        assert!((projected_pct(&weekly, NOW, week).unwrap() - 76.0).abs() < 1e-9);
+        // only since the reset
+        let after = vec![
+            pt(DAY + 60, 90.0, NOW - DAY_MS),
+            pt(DAY / 2, 0.0, reset),
+            pt(0, 6.0, reset),
+        ];
+        assert!((projected_pct(&after, NOW, week).unwrap() - 30.0).abs() < 1e-9);
+        // two hours are no direction for a week; neither is a fall or a reset time that passed
+        assert_eq!(
+            projected_pct(&[pt(120, 1.0, reset), pt(0, 9.0, reset)], NOW, week),
+            None
+        );
+        assert_eq!(
+            projected_pct(&[pt(DAY, 9.0, reset), pt(0, 8.0, reset)], NOW, week),
+            None
+        );
+        assert_eq!(projected_pct(&[pt(DAY, 9.0, NOW)], NOW, week), None);
+        // full is full
+        assert_eq!(
+            projected_pct(&[pt(0, 100.0, reset)], NOW, week),
+            Some(100.0)
+        );
+        assert_eq!(projected_pct(&[], NOW, week), None);
     }
 
     #[test]

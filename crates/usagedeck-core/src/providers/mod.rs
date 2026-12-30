@@ -34,7 +34,10 @@ pub fn clear_all_caches() {
     copilot::clear_cache();
 }
 
+use crate::history;
 use crate::store::{read_json, write_json_atomic};
+use crate::usage::limits::{HasLimits, Windows};
+use crate::view::ProviderKind;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -445,6 +448,12 @@ struct Memo<T> {
     result: ProviderResult<T>,
 }
 
+/// Whose limits a cache holds, and where they stand in a reply.
+struct Meter<T> {
+    provider: ProviderKind,
+    limits: fn(&T, i64) -> Windows,
+}
+
 /// The caching policy every provider shares:
 ///  - successful results are reused for `ttl`, failures for `failure_ttl`;
 ///  - concurrent callers for one key share a single fetch (the second waits, then reuses it);
@@ -459,6 +468,8 @@ pub struct CachedProvider<T> {
     gates: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     backoff: Mutex<HashMap<String, Backoff>>,
     activity: fn() -> Activity,
+    /// None: nothing is recorded (tests).
+    meter: Option<Meter<T>>,
 }
 
 /// An account that got a 429: no network call before `until`.
@@ -520,7 +531,20 @@ where
             gates: Mutex::new(HashMap::new()),
             backoff: Mutex::new(HashMap::new()),
             activity: current_activity,
+            meter: None,
         }
+    }
+
+    /// Record the limits of every live reply in the usage history.
+    pub fn metered(mut self, provider: ProviderKind) -> Self
+    where
+        T: HasLimits,
+    {
+        self.meter = Some(Meter {
+            provider,
+            limits: T::limits,
+        });
+        self
     }
 
     /// Replace the activity source (tests).
@@ -618,6 +642,7 @@ where
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(key);
                     cache.write(self.section, key, &data).await;
+                    self.record_limits(cache, key, &data).await;
                     let result = ProviderResult {
                         usage: Some(data),
                         stale: false,
@@ -666,7 +691,28 @@ where
         result
     }
 
-    /// Forget the memo for one key, or all keys, so the next `get` fetches again.
+    /// The one place every provider's percentages are recorded: called for a live reply only, once
+    /// per reply, never for a cached or stale value.
+    async fn record_limits(&self, cache: &UsageCache, key: &str, data: &T) {
+        let Some(meter) = &self.meter else {
+            return;
+        };
+        let now = now_ms();
+        let windows = (meter.limits)(data, now);
+        if windows.is_empty() {
+            return;
+        }
+        let reading = history::Reading {
+            t: now,
+            p: meter.provider.key_prefix().to_string(),
+            a: log_id(key),
+            w: windows,
+        };
+        let file = cache.file.with_file_name(history::HISTORY_FILE);
+        // once an hour this also rewrites the file
+        let _ = tokio::task::spawn_blocking(move || history::append(&file, &reading, now)).await;
+    }
+
     /// End a key's 429 backoff early (tests).
     #[cfg(test)]
     fn expire_backoff(&self, key: &str) {
@@ -680,6 +726,7 @@ where
         }
     }
 
+    /// Forget the memo for one key, or all keys, so the next `get` fetches again.
     pub fn invalidate(&self, key: Option<&str>) {
         let mut memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
         match key {
@@ -1011,6 +1058,62 @@ mod tests {
     #[serde(rename_all = "camelCase")]
     struct Usage {
         percent_used: f64,
+    }
+
+    impl HasLimits for Usage {
+        fn limits(&self, _now_ms: i64) -> Windows {
+            let reading = history::WindowReading {
+                pct: self.percent_used,
+                resets_at: None,
+            };
+            Windows::from([("weekly".to_string(), reading)])
+        }
+    }
+
+    #[tokio::test]
+    async fn only_live_replies_are_recorded_once_each_and_without_a_name() {
+        let dir = temp_dir("metered");
+        let cache = UsageCache::new(dir.join("usage-cache.json"));
+        let file = dir.join(history::HISTORY_FILE);
+        let provider: CachedProvider<Usage> =
+            CachedProvider::new("grokbot", Duration::from_secs(60), None)
+                .metered(ProviderKind::Grok);
+        let live = |pct: f64| move |_| async move { Ok(Usage { percent_used: pct }) };
+
+        provider.get(&cache, "a@x.com", live(10.0)).await;
+        // from the memo
+        provider.get(&cache, "a@x.com", live(11.0)).await;
+        assert_eq!(history::load_all(&file).len(), 1);
+
+        // a failure shows the last good value: not a reading
+        provider.invalidate(None);
+        let stale = provider
+            .get(&cache, "a@x.com", |_| async {
+                Err(ProviderError::Network.into())
+            })
+            .await;
+        assert!(stale.stale && stale.usage.is_some());
+        assert_eq!(history::load_all(&file).len(), 1);
+
+        provider.invalidate(None);
+        provider.get(&cache, "a@x.com", live(12.0)).await;
+        provider.get(&cache, "b@x.com", live(5.0)).await;
+        let all = history::load_all(&file);
+        let got: Vec<_> = all
+            .iter()
+            .map(|r| (r.p.as_str(), r.a.clone(), r.w["weekly"].pct))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("grok", log_id("a@x.com"), 10.0),
+                ("grok", log_id("a@x.com"), 12.0),
+                ("grok", log_id("b@x.com"), 5.0),
+            ]
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains('@') && !text.contains("x.com"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

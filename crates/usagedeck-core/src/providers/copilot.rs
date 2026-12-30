@@ -9,6 +9,7 @@ use super::util::{string_or_null, to_iso};
 use super::{
     collect_accounts, parse_reply, CachedProvider, FetchError, LiveAccount, ProviderError,
 };
+use crate::view::ProviderKind;
 use crate::Core;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -342,8 +343,9 @@ fn sign_ins() -> Vec<SignIn> {
 
 // ---- fetch ----------------------------------------------------------------------------------
 
-static CACHE: LazyLock<CachedProvider<CopilotUsage>> =
-    LazyLock::new(|| CachedProvider::new(SECTION, Duration::from_secs(60), None));
+static CACHE: LazyLock<CachedProvider<CopilotUsage>> = LazyLock::new(|| {
+    CachedProvider::new(SECTION, Duration::from_secs(60), None).metered(ProviderKind::Copilot)
+});
 
 /// Invalidate Copilot's in-memory TTL cache so an explicit Refresh now fetches live data.
 pub fn clear_cache() {

@@ -31,6 +31,7 @@ use super::cursor_usage::{
     usage_from_summary, ApiSpend, Cycle, UsageEvent,
 };
 use super::{collect_accounts, CachedProvider, FetchError, LiveAccount, ProviderError};
+use crate::view::ProviderKind;
 use crate::win::os_crypt;
 use crate::Core;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -507,8 +508,9 @@ pub fn open_cursor() -> Result<(), String> {
 
 // ---- fetch ----------------------------------------------------------------------------------
 
-static CACHE: LazyLock<CachedProvider<CursorUsage>> =
-    LazyLock::new(|| CachedProvider::new(SECTION, Duration::from_secs(30), None));
+static CACHE: LazyLock<CachedProvider<CursorUsage>> = LazyLock::new(|| {
+    CachedProvider::new(SECTION, Duration::from_secs(30), None).metered(ProviderKind::Cursor)
+});
 
 /// Invalidate Cursor's in-memory TTL cache so an explicit Refresh now fetches live data.
 pub fn clear_cache() {
