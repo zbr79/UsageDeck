@@ -5,7 +5,8 @@
 
 use super::util::{number_or_null, string_or_null, to_iso};
 use super::{
-    collect_accounts, parse_reply, CachedProvider, FetchError, LiveAccount, ProviderError,
+    collect_accounts, parse_reply, Aside, CachedProvider, FetchError, LiveAccount, ProviderError,
+    ASIDE_TTL,
 };
 use crate::view::ProviderKind;
 use crate::Core;
@@ -207,6 +208,7 @@ async fn fetch_resets(
             return None;
         }
     };
+    super::note_slow_down(&resp);
     let status = resp.status().as_u16();
     let reply = resp
         .bytes()
@@ -346,9 +348,13 @@ static CACHE: LazyLock<CachedProvider<CodexUsage>> = LazyLock::new(|| {
     CachedProvider::new(SECTION, Duration::from_secs(30), None).metered(ProviderKind::Codex)
 });
 
+/// The last resets list, by account and the count the usage reply gave with it.
+static RESETS: Aside<Option<ResetList>> = Aside::new();
+
 /// Invalidate Codex's in-memory TTL cache so an explicit Refresh now fetches live data.
 pub fn clear_cache() {
     CACHE.invalidate(None);
+    RESETS.clear();
 }
 
 async fn fetch_usage(
@@ -400,9 +406,15 @@ pub async fn accounts(core: &Core) -> Vec<Value> {
                                     let usage = fetch_usage(&core.http, &account)
                                         .await
                                         .map_err(FetchError::from)?;
-                                    let list =
-                                        fetch_resets(&core.http, &account, usage.reset_credits)
-                                            .await;
+                                    let count = usage.reset_credits;
+                                    let who = format!("{} {count:?}", account.id);
+                                    let list = match RESETS.within(&who, ASIDE_TTL) {
+                                        Some(list) => list,
+                                        None => RESETS.keep(
+                                            &who,
+                                            fetch_resets(&core.http, &account, count).await,
+                                        ),
+                                    };
                                     Ok(with_resets(usage, list))
                                 })
                                 .await

@@ -37,6 +37,7 @@ pub fn clear_all_caches() {
 use crate::history;
 use crate::store::{read_json, write_json_atomic};
 use crate::usage::limits::{HasLimits, Windows};
+use crate::usage::refresh_pace::{Pace, PACE};
 use crate::view::ProviderKind;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -185,6 +186,52 @@ pub fn summarize_tracked_rows<T>(rows: &[TrackedAccount<T>]) -> (bool, String) {
 tokio::task_local! {
     /// The Retry-After of a 429 seen during the current `CachedProvider` fetch.
     static RETRY_HINT: std::cell::Cell<Option<Duration>>;
+    /// Whether any reply of the current fetch asked for fewer requests, and for how long.
+    static SLOW_DOWN: std::cell::Cell<Option<Option<Duration>>>;
+    /// Set while only climbing providers are asked again, between two polls of all of them.
+    static BETWEEN_POLLS: ();
+}
+
+/// Run a poll that only asks climbing providers again ([`crate::usage::refresh_pace`]): every
+/// other account keeps its last result, and sign-ins that are expensive to read are used again.
+pub(crate) async fn between_polls<F: Future>(poll: F) -> F::Output {
+    BETWEEN_POLLS.scope((), poll).await
+}
+
+/// Whether this runs inside [`between_polls`].
+pub(crate) fn is_between_polls() -> bool {
+    BETWEEN_POLLS.try_with(|_| ()).is_ok()
+}
+
+/// Something a provider reads beside its meter. A faster refresh uses it again, so that only the
+/// meter is asked for more often.
+pub(crate) struct Aside<T>(Mutex<Option<(String, Instant, T)>>);
+
+/// Shorter than the time between two normal polls, so those always read it anew.
+pub(crate) const ASIDE_TTL: Duration = Duration::from_secs(55);
+
+impl<T: Clone> Aside<T> {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// The value last kept for `who`, when it is younger than `ttl`.
+    pub(crate) fn within(&self, who: &str, ttl: Duration) -> Option<T> {
+        let last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        last.as_ref()
+            .filter(|(of, at, _)| of == who && at.elapsed() < ttl)
+            .map(|(_, _, value)| value.clone())
+    }
+
+    pub(crate) fn keep(&self, who: &str, value: T) -> T {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((who.to_string(), Instant::now(), value.clone()));
+        value
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// The longest Retry-After honoured. Provisional: no service documents a maximum, this only stops
@@ -222,17 +269,36 @@ pub fn record_retry_hint(hint: Option<Duration>) {
     let _ = RETRY_HINT.try_with(|c| c.set(hint));
 }
 
-/// Call on every provider reply: on a 429 it records the Retry-After header for the backoff.
+/// Call on every reply to a provider's main request: on a 429 it records the Retry-After header for
+/// the backoff.
 pub fn note_retry_after(resp: &reqwest::Response) {
-    if resp.status().as_u16() != 429 {
-        return;
+    note_slow_down(resp);
+    if resp.status().as_u16() == 429 {
+        record_retry_hint(retry_after_of(resp));
     }
-    let hint = resp
-        .headers()
+}
+
+fn retry_after_of(resp: &reqwest::Response) -> Option<Duration> {
+    resp.headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_retry_after(v, chrono::Utc::now()));
-    record_retry_hint(hint);
+        .and_then(|v| parse_retry_after(v, chrono::Utc::now()))
+}
+
+/// Whether a reply asks for fewer requests: a 429, or a Retry-After with any status. The inner
+/// value is for how long, when it says so.
+pub(crate) fn slow_down_of(resp: &reqwest::Response) -> Option<Option<Duration>> {
+    let asked =
+        resp.status().as_u16() == 429 || resp.headers().contains_key(reqwest::header::RETRY_AFTER);
+    asked.then(|| retry_after_of(resp))
+}
+
+/// Call on the reply to a request beside the main one: its 429 is no failure of the fetch, but it
+/// ends a faster refresh all the same.
+pub(crate) fn note_slow_down(resp: &reqwest::Response) {
+    if let Some(asked) = slow_down_of(resp) {
+        let _ = SLOW_DOWN.try_with(|c| c.set(Some(c.get().flatten().max(asked))));
+    }
 }
 
 /// A failed fetch. `fallback` is shown only when there is no cached value either (never persisted).
@@ -452,6 +518,7 @@ struct Memo<T> {
 struct Meter<T> {
     provider: ProviderKind,
     limits: fn(&T, i64) -> Windows,
+    pace: &'static Pace,
 }
 
 /// The caching policy every provider shares:
@@ -503,6 +570,16 @@ fn current_activity() -> Activity {
     }
 }
 
+/// Nobody looks at the strip: no faster refresh.
+fn is_away(activity: Activity) -> bool {
+    activity.locked || activity.idle > IDLE_AFTER
+}
+
+/// Whether the user is away now, or the PC locked.
+pub(crate) fn user_is_away() -> bool {
+    is_away(current_activity())
+}
+
 /// After this long without input the user is away and polling slows down to this interval.
 pub const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
 
@@ -535,7 +612,8 @@ where
         }
     }
 
-    /// Record the limits of every live reply in the usage history.
+    /// Record the limits of every live reply in the usage history, and ask more often while they
+    /// climb.
     pub fn metered(mut self, provider: ProviderKind) -> Self
     where
         T: HasLimits,
@@ -543,7 +621,17 @@ where
         self.meter = Some(Meter {
             provider,
             limits: T::limits,
+            pace: &PACE,
         });
+        self
+    }
+
+    /// Replace the refresh pace, and with it its clock (tests).
+    #[cfg(test)]
+    fn with_pace(mut self, pace: &'static Pace) -> Self {
+        if let Some(meter) = &mut self.meter {
+            meter.pace = pace;
+        }
         self
     }
 
@@ -561,9 +649,19 @@ where
     fn fresh(&self, key: &str, activity: Activity) -> Option<ProviderResult<T>> {
         let memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
         let hit = memo.get(key)?;
-        let base = if hit.ok { self.ttl } else { self.failure_ttl };
-        let ttl = effective_ttl(base, activity.idle, activity.locked);
-        (hit.at.elapsed() < ttl).then(|| hit.result.clone())
+        let climbs = self.meter.as_ref().and_then(|m| {
+            m.pace
+                .stands_for(m.provider, &log_id(key), is_away(activity))
+        });
+        let fresh = match climbs {
+            Some(left) => !left.is_zero(),
+            None if is_between_polls() => true,
+            None => {
+                let base = if hit.ok { self.ttl } else { self.failure_ttl };
+                hit.at.elapsed() < effective_ttl(base, activity.idle, activity.locked)
+            }
+        };
+        fresh.then(|| hit.result.clone())
     }
 
     /// The last good value from disk, marked stale, with `error` as the reason (or `fallback`
@@ -629,20 +727,30 @@ where
                 .await;
             (false, result)
         } else {
-            let (outcome, hint) = RETRY_HINT
-                .scope(std::cell::Cell::new(None), async {
-                    let outcome = fetch(key.to_string()).await;
-                    (outcome, RETRY_HINT.with(|c| c.get()))
-                })
-                .await;
-            match outcome {
+            if let Some(m) = &self.meter {
+                m.pace.asked(m.provider, &log_id(key));
+            }
+            let watched = RETRY_HINT.scope(std::cell::Cell::new(None), async {
+                let outcome = fetch(key.to_string()).await;
+                (
+                    outcome,
+                    RETRY_HINT.with(|c| c.get()),
+                    SLOW_DOWN.with(|c| c.get()),
+                )
+            });
+            let (outcome, hint, mut slow_down) =
+                SLOW_DOWN.scope(std::cell::Cell::new(None), watched).await;
+            if matches!(&outcome, Err(e) if e.error == ProviderError::RateLimited) {
+                slow_down = slow_down.or(Some(hint));
+            }
+            let result = match outcome {
                 Ok(data) => {
                     self.backoff
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(key);
                     cache.write(self.section, key, &data).await;
-                    self.record_limits(cache, key, &data).await;
+                    self.note_limits(cache, key, &data).await;
                     let result = ProviderResult {
                         usage: Some(data),
                         stale: false,
@@ -653,6 +761,9 @@ where
                     (true, result)
                 }
                 Err(FetchError { error, fallback }) => {
+                    if let Some(m) = &self.meter {
+                        m.pace.failed(m.provider, &log_id(key));
+                    }
                     if error == ProviderError::RateLimited {
                         let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
                         let failures = backoff.get(key).map_or(0, |b| b.failures) + 1;
@@ -678,7 +789,11 @@ where
                         .await;
                     (false, result)
                 }
+            };
+            if let (Some(m), Some(retry_after)) = (&self.meter, slow_down) {
+                m.pace.slow_down(m.provider, retry_after);
             }
+            result
         };
         self.memo.lock().unwrap_or_else(|e| e.into_inner()).insert(
             key.to_string(),
@@ -691,9 +806,9 @@ where
         result
     }
 
-    /// The one place every provider's percentages are recorded: called for a live reply only, once
-    /// per reply, never for a cached or stale value.
-    async fn record_limits(&self, cache: &UsageCache, key: &str, data: &T) {
+    /// The one place every provider's percentages are recorded and watched: called for a live reply
+    /// only, once per reply, never for a cached or stale value.
+    async fn note_limits(&self, cache: &UsageCache, key: &str, data: &T) {
         let Some(meter) = &self.meter else {
             return;
         };
@@ -702,6 +817,7 @@ where
         if windows.is_empty() {
             return;
         }
+        meter.pace.read(meter.provider, &log_id(key), &windows);
         let reading = history::Reading {
             t: now,
             p: meter.provider.key_prefix().to_string(),
