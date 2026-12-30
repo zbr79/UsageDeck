@@ -1,6 +1,6 @@
 # UsageDeck
 
-A **100% pure-Rust** Windows 11/10 taskbar monitor that tracks AI subscription usage across **five
+A **100% pure-Rust** Windows 11/10 taskbar monitor that tracks AI subscription usage across **seven
 providers**. It renders a compact right-side taskbar strip, an anchored hover/click flyout, and a
 native Windows Settings dialog directly with Win32 + Direct2D/DirectWrite — **zero WebView2, zero
 Node.js, zero Tauri, zero Electron**.
@@ -12,6 +12,8 @@ Node.js, zero Tauri, zero Electron**.
 | **Grok Bot**    | Weekly usage %, plan badge, reset countdown                                                                   | Grok Bot local sign-in (falls back to Cursor's) → `api2.cursor.sh`                                                                             |
 | **Codex**       | 5-hour & weekly usage %, plan badge (Free/Plus/Pro), reset credits, reset countdown                           | Codex CLI sign-in → ChatGPT `wham/usage`                                                                                                       |
 | **Claude**      | 5-hour, weekly, and model-specific weekly (Fable) limits, banked resets (`↺ N`), spend rate ($/h) and pace    | Claude desktop / Claude Code sign-in → Anthropic OAuth usage; dollars from local Claude Code logs (usage fields only)                          |
+| **Antigravity** | 5-hour & weekly usage % per model group, plan, reset countdown                                                | Antigravity / `agy` CLI sign-in → Google `cloudcode-pa.googleapis.com`, or the `agy` CLI itself                                                |
+| **Copilot**     | Monthly premium requests (chat requests on the Free plan), plan badge, reset countdown. **Off until turned on** | Copilot CLI sign-in (else GitHub CLI) → `api.github.com/copilot_internal/user`                                                                 |
 
 Other apps' sign-ins are **read, never written**: UsageDeck never refreshes or rotates another
 app's tokens. When a sign-in expires, the provider shows its last known numbers with a `re-auth`

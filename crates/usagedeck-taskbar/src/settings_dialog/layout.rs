@@ -358,6 +358,7 @@ pub fn provider_enabled(settings: &Settings, wp: WidgetProvider) -> bool {
         WidgetProvider::Grok => settings.grok_enabled,
         WidgetProvider::Opencode => settings.opencode_enabled,
         WidgetProvider::Antigravity => settings.antigravity_enabled,
+        WidgetProvider::Copilot => settings.copilot_enabled,
     }
 }
 
@@ -379,6 +380,10 @@ pub fn provider_bars(
         WidgetProvider::Codex | WidgetProvider::Antigravity => vec![
             ("fiveHour", "5-hour (5h)".to_string()),
             ("weekly", "Weekly".to_string()),
+        ],
+        WidgetProvider::Copilot => vec![
+            ("monthly", "Monthly (M)".to_string()),
+            ("chat", "Monthly chat (Free plan)".to_string()),
         ],
         WidgetProvider::Claude => vec![
             ("fiveHour", "5-hour (5h)".to_string()),
@@ -410,6 +415,7 @@ fn parse_provider_prefix(prefix: &str) -> Option<WidgetProvider> {
         "codex" => Some(WidgetProvider::Codex),
         "claude" => Some(WidgetProvider::Claude),
         "antigravity" => Some(WidgetProvider::Antigravity),
+        "copilot" => Some(WidgetProvider::Copilot),
         _ => None,
     }
 }
@@ -1554,6 +1560,7 @@ fn rows_for_provider(snapshot: &SettingsSnapshot, kind: ProviderKind) -> &[Setti
         ProviderKind::Grok => &snapshot.grok,
         ProviderKind::OpenCode => &snapshot.opencode,
         ProviderKind::Antigravity => &snapshot.antigravity,
+        ProviderKind::Copilot => &snapshot.copilot,
     }
 }
 
@@ -1599,6 +1606,25 @@ fn build_provider_page(b: &mut ContentBuilder, kind: ProviderKind, input: &Layou
                         "Install Antigravity CLI",
                         Action::InstallAntigravityCli,
                     )),
+                );
+            } else if kind == ProviderKind::Copilot && !input.settings.copilot_enabled {
+                build_empty_state_card(
+                    b,
+                    "Copilot is off. When on, UsageDeck reads your Copilot CLI or GitHub CLI sign-in and sends it only to GitHub to check usage.",
+                    Some((
+                        "Turn on Copilot",
+                        Action::ToggleProviderEnabled(WidgetProvider::Copilot),
+                    )),
+                );
+            } else if kind == ProviderKind::Copilot {
+                build_empty_state_card(
+                    b,
+                    if input.loading {
+                        "Looking for your Copilot CLI or GitHub CLI sign-in…"
+                    } else {
+                        "Sign in with the Copilot CLI (type /login in it) or the GitHub CLI (gh auth login), then click Refresh."
+                    },
+                    None,
                 );
             } else {
                 build_empty_state_card(
@@ -1887,6 +1913,23 @@ fn table_bar_columns(
             ("fiveHour".into(), "5-hour".into()),
             ("weekly".into(), "Weekly".into()),
         ],
+        // Free plans have a chat allowance, paid plans a premium one: list what the accounts have.
+        ProviderKind::Copilot => {
+            let has_chat = rows
+                .iter()
+                .any(|r| r.bars.iter().any(|bar| bar.key == "chat"));
+            let has_monthly = rows
+                .iter()
+                .any(|r| r.bars.iter().any(|bar| bar.key == "monthly"));
+            let mut cols = Vec::new();
+            if has_monthly || !has_chat {
+                cols.push(("monthly".into(), "Monthly".into()));
+            }
+            if has_chat {
+                cols.push(("chat".into(), "Monthly chat".into()));
+            }
+            cols
+        }
         ProviderKind::Codex => {
             let has_weekly = rows
                 .iter()
@@ -1933,7 +1976,10 @@ fn extra_column_header(kind: ProviderKind) -> Option<&'static str> {
     match kind {
         ProviderKind::Claude | ProviderKind::Codex => Some("Resets"),
         ProviderKind::Cursor => Some("API spend"),
-        ProviderKind::Grok | ProviderKind::OpenCode | ProviderKind::Antigravity => None,
+        ProviderKind::Grok
+        | ProviderKind::OpenCode
+        | ProviderKind::Antigravity
+        | ProviderKind::Copilot => None,
     }
 }
 
@@ -2629,6 +2675,43 @@ mod tests {
             subscription_ends_label: None,
             subscription_ends_soon: false,
         }
+    }
+
+    #[test]
+    fn copilot_page_offers_the_switch_only_while_copilot_is_off() {
+        let page = |enabled: bool| {
+            let settings = Settings {
+                copilot_enabled: enabled,
+                ..Settings::default()
+            };
+            let snapshot = usagedeck_core::view::cached_settings_snapshot(
+                std::path::Path::new("no-such-folder"),
+                settings.clone(),
+            );
+            let layout = build_layout(&LayoutInput {
+                client_w: 1000.0,
+                client_h: 700.0,
+                page: PageId::Provider(ProviderKind::Copilot),
+                settings: &settings,
+                snapshot: Some(&snapshot),
+                loading: false,
+                app_version: "0.0.0",
+                update_status_text: "",
+                update_checking: false,
+                update_ready_version: None,
+                expanded_snoozed: None,
+                spend_range: SpendRange::Min15,
+                scroll_y: 0.0,
+                now_ms: 1_700_000_000_000,
+                toast: None,
+            });
+            layout
+                .hits
+                .iter()
+                .any(|h| h.action == Action::ToggleProviderEnabled(WidgetProvider::Copilot))
+        };
+        assert!(page(false));
+        assert!(!page(true));
     }
 
     #[test]

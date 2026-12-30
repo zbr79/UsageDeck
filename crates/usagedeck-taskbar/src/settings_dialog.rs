@@ -104,6 +104,8 @@ static CLASS_REGISTERED: Once = Once::new();
 static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 static POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// The poll in flight started before a change it has to include: drop its result and poll again.
+static POLL_OUTDATED: AtomicBool = AtomicBool::new(false);
 
 static PENDING_UPDATE_TEXT: Mutex<Option<(String, bool)>> = Mutex::new(None);
 static PENDING_UPDATE_READY: Mutex<Option<Option<String>>> = Mutex::new(None);
@@ -724,10 +726,17 @@ fn shared_settings_core() -> Option<Arc<Core>> {
         .clone()
 }
 
+/// Poll with the settings as they are now, replacing a poll that is already in flight.
+fn restart_settings_poll() {
+    POLL_OUTDATED.store(true, Ordering::Release);
+    spawn_settings_poll();
+}
+
 fn spawn_settings_poll() {
     if POLL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
+    POLL_OUTDATED.store(false, Ordering::Release);
     let _ = std::thread::Builder::new()
         .name("usagedeck-settings-poll".into())
         .spawn(|| {
@@ -741,6 +750,10 @@ fn spawn_settings_poll() {
             })();
 
             POLL_IN_FLIGHT.store(false, Ordering::Release);
+            if POLL_OUTDATED.load(Ordering::Acquire) {
+                spawn_settings_poll();
+                return;
+            }
 
             if let Some(snapshot) = snap {
                 if let Ok(mut last) = LAST_SETTINGS_SNAPSHOT.lock() {
@@ -940,6 +953,7 @@ impl SettingsState {
                 ProviderKind::Grok => &mut snap.grok,
                 ProviderKind::OpenCode => &mut snap.opencode,
                 ProviderKind::Antigravity => &mut snap.antigravity,
+                ProviderKind::Copilot => &mut snap.copilot,
             };
             for row in list.iter_mut() {
                 if row.id.eq_ignore_ascii_case(account_id) {
@@ -963,6 +977,7 @@ impl SettingsState {
                 ProviderKind::Grok => &mut snap.grok,
                 ProviderKind::OpenCode => &mut snap.opencode,
                 ProviderKind::Antigravity => &mut snap.antigravity,
+                ProviderKind::Copilot => &mut snap.copilot,
             };
             for row in list.iter_mut() {
                 if row.id.eq_ignore_ascii_case(account_id) {
@@ -1005,6 +1020,7 @@ fn subscription_account_keys(provider: ProviderKind, account_id: &str) -> (Strin
 enum DeferredAction {
     None,
     NotifyChanged(Arc<dyn Fn() + Send + Sync>),
+    NotifyChangedAndRepoll(Arc<dyn Fn() + Send + Sync>),
     RunCustomUpdate(Arc<dyn Fn(HWND) + Send + Sync>),
     RunBuiltinUpdate,
     PollSnapshot,
@@ -1287,6 +1303,7 @@ fn execute_action(hwnd: HWND, action: Action) {
                         WidgetProvider::Grok => s.grok_enabled = next_val,
                         WidgetProvider::Opencode => s.opencode_enabled = next_val,
                         WidgetProvider::Antigravity => s.antigravity_enabled = next_val,
+                        WidgetProvider::Copilot => s.copilot_enabled = next_val,
                     }
                     s
                 })
@@ -1297,6 +1314,13 @@ fn execute_action(hwnd: HWND, action: Action) {
                     if next_val { "shown on" } else { "hidden from" }
                 ));
                 deferred = DeferredAction::NotifyChanged(state.on_changed.clone());
+                // Unlike the others, Copilot's accounts are only looked up while it is on.
+                if wp == WidgetProvider::Copilot {
+                    state.loading = true;
+                    state.rebuild_layout();
+                    state.invalidate();
+                    deferred = DeferredAction::NotifyChangedAndRepoll(state.on_changed.clone());
+                }
             }
         }
         Action::ToggleSnoozedExpand(wp) => {
@@ -1545,6 +1569,10 @@ fn execute_action(hwnd: HWND, action: Action) {
     match deferred {
         DeferredAction::None => {}
         DeferredAction::NotifyChanged(cb) => cb(),
+        DeferredAction::NotifyChangedAndRepoll(cb) => {
+            cb();
+            restart_settings_poll();
+        }
         DeferredAction::RunCustomUpdate(cb) => cb(hwnd),
         DeferredAction::RunBuiltinUpdate => run_builtin_update_check(),
         DeferredAction::PollSnapshot => spawn_settings_poll(),
@@ -1836,6 +1864,7 @@ fn run_account_context_menu(
                             ProviderKind::Grok => &mut snap.grok,
                             ProviderKind::OpenCode => &mut snap.opencode,
                             ProviderKind::Antigravity => &mut snap.antigravity,
+                            ProviderKind::Copilot => &mut snap.copilot,
                         };
                         for row in list.iter_mut() {
                             if row.id.eq_ignore_ascii_case(&account_id) {
@@ -2058,6 +2087,7 @@ fn remove_tracked_account(provider: ProviderKind, account_id: &str) {
                         ProviderKind::Grok => &mut snap.grok,
                         ProviderKind::OpenCode => &mut snap.opencode,
                         ProviderKind::Antigravity => &mut snap.antigravity,
+                        ProviderKind::Copilot => &mut snap.copilot,
                     };
                     list.retain(|r| !r.id.eq_ignore_ascii_case(account_id));
                 }

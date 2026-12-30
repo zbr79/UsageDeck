@@ -1,0 +1,41 @@
+{
+  "login": "Octo-Dev",
+  "access_type_sku": "plus_monthly_subscriber_quota",
+  "copilot_plan": "individual_pro",
+  "chat_enabled": true,
+  "organization_login_list": [],
+  "quota_reset_date": "2027-01-01",
+  "quota_reset_date_utc": "2027-01-01T00:00:00.000Z",
+  "quota_snapshots": {
+    "chat": {
+      "entitlement": 0,
+      "overage_count": 0,
+      "overage_permitted": false,
+      "percent_remaining": 100.0,
+      "quota_id": "chat",
+      "quota_remaining": 0.0,
+      "remaining": 0,
+      "unlimited": true
+    },
+    "completions": {
+      "entitlement": 0,
+      "overage_count": 0,
+      "overage_permitted": false,
+      "percent_remaining": 100.0,
+      "quota_id": "completions",
+      "quota_remaining": 0.0,
+      "remaining": 0,
+      "unlimited": true
+    },
+    "premium_interactions": {
+      "entitlement": 1500,
+      "overage_count": 0,
+      "overage_permitted": true,
+      "percent_remaining": 72.5,
+      "quota_id": "premium_interactions",
+      "quota_remaining": 1087.5,
+      "remaining": 1087,
+      "unlimited": false
+    }
+  }
+}

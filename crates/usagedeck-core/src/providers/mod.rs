@@ -12,6 +12,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod claude_resets;
 pub mod codex;
+pub mod copilot;
 pub mod cursor;
 pub mod cursor_auth;
 pub mod cursor_diag;
@@ -30,6 +31,7 @@ pub fn clear_all_caches() {
     grok::clear_cache();
     opencode::clear_cache();
     antigravity::clear_cache();
+    copilot::clear_cache();
 }
 
 use crate::store::{read_json, write_json_atomic};

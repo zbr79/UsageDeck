@@ -478,6 +478,7 @@ pub enum WidgetProvider {
     Codex,
     Claude,
     Antigravity,
+    Copilot,
 }
 
 impl WidgetProvider {
@@ -489,6 +490,7 @@ impl WidgetProvider {
             "codex" => Self::Codex,
             "claude" => Self::Claude,
             "antigravity" => Self::Antigravity,
+            "copilot" => Self::Copilot,
             _ => return None,
         })
     }
@@ -502,17 +504,19 @@ impl WidgetProvider {
             Self::Codex => &["fiveHour", "weekly"],
             Self::Claude => &["fiveHour", "weekly", "scoped"],
             Self::Antigravity => &["fiveHour", "weekly"],
+            Self::Copilot => &["monthly", "chat"],
         }
     }
 }
 
-pub const DEFAULT_PROVIDER_ORDER: [WidgetProvider; 6] = [
+pub const DEFAULT_PROVIDER_ORDER: [WidgetProvider; 7] = [
     WidgetProvider::Opencode,
     WidgetProvider::Cursor,
     WidgetProvider::Grok,
     WidgetProvider::Codex,
     WidgetProvider::Claude,
     WidgetProvider::Antigravity,
+    WidgetProvider::Copilot,
 ];
 
 fn default_true() -> bool {
@@ -582,6 +586,9 @@ pub struct Settings {
     pub claude_enabled: bool,
     #[serde(default = "default_true")]
     pub antigravity_enabled: bool,
+    /// Off until the user turns it on: it reads a GitHub sign-in, which can do more than show usage
+    #[serde(default)]
+    pub copilot_enabled: bool,
     pub deepseek_peak_hour_warning: bool,
     /// hide the widget while a full-screen app is in front on its monitor
     pub hide_in_fullscreen: bool,
@@ -635,6 +642,7 @@ impl Default for Settings {
             codex_enabled: true,
             claude_enabled: true,
             antigravity_enabled: true,
+            copilot_enabled: false,
             deepseek_peak_hour_warning: true,
             hide_in_fullscreen: true,
             show_provider_names: false,
@@ -885,13 +893,14 @@ pub fn apply_settings_patch_at(current: &Settings, patch: &Value, now_ms: u64) -
     };
     let mut next = current.clone();
     {
-        let bools: [(&str, &mut bool); 13] = [
+        let bools: [(&str, &mut bool); 14] = [
             ("opencodeEnabled", &mut next.opencode_enabled),
             ("cursorEnabled", &mut next.cursor_enabled),
             ("grokEnabled", &mut next.grok_enabled),
             ("codexEnabled", &mut next.codex_enabled),
             ("claudeEnabled", &mut next.claude_enabled),
             ("antigravityEnabled", &mut next.antigravity_enabled),
+            ("copilotEnabled", &mut next.copilot_enabled),
             (
                 "deepseekPeakHourWarning",
                 &mut next.deepseek_peak_hour_warning,
@@ -1370,7 +1379,7 @@ mod tests {
         use WidgetProvider::*;
         assert_eq!(
             next.provider_order,
-            vec![Claude, Grok, Opencode, Cursor, Codex, Antigravity]
+            vec![Claude, Grok, Opencode, Cursor, Codex, Antigravity, Copilot]
         );
         let out = serde_json::to_value(&next).unwrap();
         assert_eq!(out["themeMode"], json!("light"));
@@ -1605,6 +1614,20 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("antigravityEnabled");
         let parsed: Settings = serde_json::from_value(legacy).unwrap();
         assert!(parsed.antigravity_enabled);
+    }
+
+    #[test]
+    fn copilot_stays_off_until_the_user_turns_it_on() {
+        assert!(!Settings::default().copilot_enabled);
+        // settings.json from before Copilot: still off, and Copilot joins the end of the order
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("copilotEnabled");
+        old["providerOrder"] = json!(["codex", "claude"]);
+        let loaded = normalize_settings(Some(&old));
+        assert!(!loaded.copilot_enabled);
+        assert_eq!(loaded.provider_order.last(), Some(&WidgetProvider::Copilot));
+        let on = apply_settings_patch(&loaded, &json!({ "copilotEnabled": true }));
+        assert!(on.copilot_enabled);
     }
 
     #[test]

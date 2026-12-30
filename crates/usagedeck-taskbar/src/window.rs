@@ -3140,6 +3140,7 @@ mod tests {
                 WidgetProvider::Opencode,
                 WidgetProvider::Claude,
                 WidgetProvider::Antigravity,
+                WidgetProvider::Copilot,
             ]
         );
 
@@ -3159,6 +3160,7 @@ mod tests {
                 WidgetProvider::Codex,
                 WidgetProvider::Opencode,
                 WidgetProvider::Claude,
+                WidgetProvider::Copilot,
             ]
         );
 
