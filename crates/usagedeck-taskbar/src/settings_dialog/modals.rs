@@ -8,6 +8,7 @@
 //! `RefCell` borrow because each modal runs its own nested Win32 message loop.
 
 use crate::settings_dialog::is_valid_opencode_key;
+use crate::settings_dialog::layout::missing_keys_text;
 use crate::settings_dialog::theme::apply_titlebar_theme;
 use std::cell::RefCell;
 use std::sync::Once;
@@ -27,9 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     IsDialogMessageW, LoadCursorW, MessageBoxW, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetWindowTextW, ShowWindow, TranslateMessage, HMENU, IDC_ARROW, IDYES,
-    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_ERASEBKGND, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_ERASEBKGND, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const BS_PUSHBUTTON: u32 = 0x0000_0000;
@@ -226,6 +227,46 @@ pub fn confirm_remove_account(
             PCWSTR(title.as_ptr()),
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         ) == IDYES
+    }
+}
+
+/// Confirm restoring the backup made at `when` (`No` is the default button).
+pub fn confirm_restore(owner: HWND, when: &str, keys_unreadable: usize) -> bool {
+    let missing = if keys_unreadable > 0 {
+        format!(
+            "\n\nWhen this backup was made, {}.",
+            missing_keys_text(keys_unreadable)
+        )
+    } else {
+        String::new()
+    };
+    let msg = wide(&format!(
+        "Put your data back to how it was on {when}?\n\nSettings, accounts, usage history and saved API keys will be replaced. Your current data is backed up first, so you can undo this.{missing}\n\nUsageDeck restarts to do it."
+    ));
+    // SAFETY: NUL-terminated UTF-16 strings; runs modal confirmation outside any RefCell borrow.
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(msg.as_ptr()),
+            w!("Restore backup"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
+/// Say why a restore did not start.
+pub fn show_restore_failed(owner: HWND, reason: &str) {
+    let msg = wide(&format!(
+        "Couldn't restore this backup: {reason}\n\nNothing was changed."
+    ));
+    // SAFETY: NUL-terminated UTF-16 strings; runs the message box outside any RefCell borrow.
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(msg.as_ptr()),
+            w!("Restore backup"),
+            MB_OK | MB_ICONWARNING,
+        );
     }
 }
 

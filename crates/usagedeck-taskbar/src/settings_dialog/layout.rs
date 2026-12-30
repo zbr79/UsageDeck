@@ -8,10 +8,14 @@ use crate::settings_dialog::theme::{
     calibration_text, format_share_pct, format_snooze_duration, format_usd, format_usd_rate,
     plan_badge_tone, spend_series, BadgeTone, SpendRange,
 };
+use chrono::{DateTime, Local};
+use usagedeck_core::backup::{Backup, Trigger};
 use usagedeck_core::store::{
     AppSkin, PanelTheme, Settings, TaskbarExhaustedStyle, TaskbarMeterStyle, ThemeMode,
     WidgetProvider,
 };
+use usagedeck_core::updater::hold::UpdateHold;
+use usagedeck_core::updater::release::Version;
 use usagedeck_core::view::{
     BarSeverity, BarView, ProviderKind, SettingsAccountRow, SettingsSnapshot,
 };
@@ -27,6 +31,11 @@ pub const MAX_CONTENT_W_DIP: f32 = 960.0;
 pub const CONTENT_PAD_X_DIP: f32 = 32.0;
 pub const CONTENT_PAD_TOP_DIP: f32 = 28.0;
 pub const CONTENT_PAD_BOTTOM_DIP: f32 = 36.0;
+
+/// Status text from the click on "Install v…" until the installer takes over.
+pub const INSTALLING_TEXT: &str = "Installing update…";
+/// How long the Backups card says "Backed up just now".
+const BACKUP_DONE_SHOWN_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DipRect {
@@ -89,6 +98,10 @@ impl PageId {
 pub enum Action {
     SelectPage(PageId),
     CheckUpdates,
+    ToggleAutomaticUpdates,
+    BackUpNow,
+    RestoreBackup,
+    OpenBackupFolder,
     OpenAccountFolder,
     OpenLogFolder,
     CopyDiagnostics,
@@ -332,6 +345,15 @@ pub struct SettingsLayout {
     pub toast: Option<(DipRect, String)>,
 }
 
+/// Where "Back up now" is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackupRun {
+    Idle,
+    Running,
+    Done { at_ms: u64 },
+    Failed(String),
+}
+
 pub struct LayoutInput<'a> {
     pub client_w: f32,
     pub client_h: f32,
@@ -343,6 +365,10 @@ pub struct LayoutInput<'a> {
     pub update_status_text: &'a str,
     pub update_checking: bool,
     pub update_ready_version: Option<&'a str>,
+    /// `None` when updates install by themselves.
+    pub update_hold: Option<&'a UpdateHold>,
+    pub last_backup: Option<&'a Backup>,
+    pub backup_run: &'a BackupRun,
     pub expanded_snoozed: Option<WidgetProvider>,
     pub spend_range: SpendRange,
     pub scroll_y: f32,
@@ -764,50 +790,12 @@ impl ContentBuilder {
         checked: bool,
         action: Action,
     ) {
-        let row_h = 68.0;
+        let text_w = (self.w - 84.0).max(100.0);
+        let subtitle = subtitle.map(|text| (text, false));
+        let row_h = row_height(subtitle, text_w);
         let card = DipRect::new(self.x, self.y, self.w, row_h);
         self.items.push(ContentItem::Card { rect: card });
-
-        let text_w = (self.w - 84.0).max(100.0);
-        if let Some(sub) = subtitle {
-            self.items.push(ContentItem::Text {
-                rect: DipRect::new(self.x + 16.0, self.y + 14.0, text_w, 20.0),
-                text: title.to_string(),
-                size: 14.0,
-                semi_bold: false,
-                muted: false,
-                warn: false,
-                align_right: false,
-                align_center: false,
-                mono: false,
-                wrap: false,
-            });
-            self.items.push(ContentItem::Text {
-                rect: DipRect::new(self.x + 16.0, self.y + 36.0, text_w, 18.0),
-                text: sub.to_string(),
-                size: 12.0,
-                semi_bold: false,
-                muted: true,
-                warn: false,
-                align_right: false,
-                align_center: false,
-                mono: false,
-                wrap: false,
-            });
-        } else {
-            self.items.push(ContentItem::Text {
-                rect: DipRect::new(self.x + 16.0, self.y + (row_h - 20.0) * 0.5, text_w, 20.0),
-                text: title.to_string(),
-                size: 14.0,
-                semi_bold: false,
-                muted: false,
-                warn: false,
-                align_right: false,
-                align_center: false,
-                mono: false,
-                wrap: false,
-            });
-        }
+        self.add_row_text(self.x + 16.0, text_w, title, subtitle, false);
 
         let toggle = DipRect::new(
             self.x + self.w - 16.0 - 40.0,
@@ -834,6 +822,122 @@ impl ContentBuilder {
         self.y += row_h + 4.0;
     }
 
+    /// Title and subtitle of a card row starting at `self.y`. The subtitle is `(text, warn)` and
+    /// wraps when it is wider than `w`; [`row_height`] makes the room for it.
+    fn add_row_text(
+        &mut self,
+        x: f32,
+        w: f32,
+        title: &str,
+        subtitle: Option<(&str, bool)>,
+        at_top: bool,
+    ) {
+        let title_y = if subtitle.is_some() || at_top {
+            14.0
+        } else {
+            (ROW_H - 20.0) * 0.5
+        };
+        self.items.push(ContentItem::Text {
+            rect: DipRect::new(x, self.y + title_y, w, 20.0),
+            text: title.to_string(),
+            size: 14.0,
+            semi_bold: false,
+            muted: false,
+            warn: false,
+            align_right: false,
+            align_center: false,
+            mono: false,
+            wrap: false,
+        });
+        let Some((text, warn)) = subtitle else {
+            return;
+        };
+        let lines = text_lines(text, SUBTITLE_SIZE, w);
+        let rect = if lines > 1 {
+            // Wrapped text starts at the top of its box, a single line sits in the middle.
+            DipRect::new(x, self.y + 37.0, w, lines as f32 * SUBTITLE_LINE_H)
+        } else {
+            DipRect::new(x, self.y + 36.0, w, 18.0)
+        };
+        self.items.push(ContentItem::Text {
+            rect,
+            text: text.to_string(),
+            size: SUBTITLE_SIZE,
+            semi_bold: false,
+            muted: !warn,
+            warn,
+            align_right: false,
+            align_center: false,
+            mono: false,
+            wrap: lines > 1,
+        });
+    }
+
+    /// A card row with buttons (`label, enabled, action`) on the right. Where the window is too
+    /// narrow for the title next to them, they go below the text, on as many lines as they need.
+    fn add_button_row(
+        &mut self,
+        title: &str,
+        subtitle: Option<(&str, bool)>,
+        buttons: &[(&str, bool, Action)],
+    ) {
+        const GAP: f32 = 8.0;
+        let left = self.x + 16.0;
+        let inner_w = self.w - 32.0;
+        let mut widths: Vec<f32> = buttons
+            .iter()
+            .map(|(label, _, _)| estimate_btn_width(label, ButtonStyle::Secondary))
+            .collect();
+        let total_w = widths.iter().sum::<f32>() + GAP * widths.len().saturating_sub(1) as f32;
+        let beside_w = inner_w - total_w - 16.0;
+        let below = beside_w < estimate_text_width(title, 14.0);
+
+        let mut rects = Vec::with_capacity(buttons.len());
+        let (text_w, row_h) = if below {
+            let text_bottom = match subtitle {
+                Some(_) => row_height(subtitle, inner_w) - 15.0,
+                None => 34.0,
+            };
+            let mut bx = left;
+            let mut by = self.y + text_bottom + 10.0;
+            for w in &mut widths {
+                // Slightly tighter than next to the text, so three short buttons share one line.
+                *w -= 8.0;
+                if bx > left && bx + *w > left + inner_w {
+                    bx = left;
+                    by += 32.0 + GAP;
+                }
+                rects.push(DipRect::new(bx, by, *w, 32.0));
+                bx += *w + GAP;
+            }
+            (inner_w, by + 32.0 + 16.0 - self.y)
+        } else {
+            let row_h = row_height(subtitle, beside_w);
+            let mut bx = left + inner_w - total_w;
+            for w in &widths {
+                rects.push(DipRect::new(bx, self.y + (row_h - 32.0) * 0.5, *w, 32.0));
+                bx += *w + GAP;
+            }
+            (beside_w, row_h)
+        };
+
+        self.items.push(ContentItem::Card {
+            rect: DipRect::new(self.x, self.y, self.w, row_h),
+        });
+        self.add_row_text(left, text_w, title, subtitle, below);
+        for ((label, enabled, action), rect) in buttons.iter().zip(rects) {
+            self.items.push(ContentItem::Button {
+                rect,
+                label: (*label).to_string(),
+                style: ButtonStyle::Secondary,
+                disabled: !enabled,
+                action: action.clone(),
+            });
+            self.add_hit(rect, action.clone(), *enabled);
+        }
+        self.y += row_h + 4.0;
+    }
+
     fn add_segmented_row(&mut self, title: &str, options: &[(&'static str, bool, Action)]) {
         let row_h = 68.0;
         let card = DipRect::new(self.x, self.y, self.w, row_h);
@@ -857,7 +961,7 @@ impl ContentBuilder {
             total_w,
             seg_h,
         );
-        let text_w = (track.x - self.x - 28.0).max(80.0);
+        let text_w = (track.x - self.x - 24.0).max(80.0);
         self.items.push(ContentItem::Text {
             rect: DipRect::new(self.x + 16.0, self.y + (row_h - 20.0) * 0.5, text_w, 20.0),
             text: title.to_string(),
@@ -974,6 +1078,43 @@ impl ContentBuilder {
     }
 }
 
+const ROW_H: f32 = 68.0;
+const SUBTITLE_SIZE: f32 = 12.0;
+const SUBTITLE_LINE_H: f32 = 16.0;
+/// Average character width of Segoe UI, in ems, rounded up.
+const AVG_CHAR_EM: f32 = 0.47;
+
+fn estimate_text_width(text: &str, size: f32) -> f32 {
+    text.chars().count() as f32 * size * AVG_CHAR_EM
+}
+
+/// Lines `text` needs at this width when it wraps between words.
+fn text_lines(text: &str, size: f32, width: f32) -> usize {
+    let max = ((width / (size * AVG_CHAR_EM)) as usize).max(1);
+    let mut lines = 1;
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if used > 0 && used + 1 + len > max {
+            lines += 1;
+            used = len;
+        } else {
+            used += len + usize::from(used > 0);
+        }
+        while used > max {
+            lines += 1;
+            used -= max;
+        }
+    }
+    lines
+}
+
+/// Height of a card row whose subtitle has `text_w` to wrap in.
+fn row_height(subtitle: Option<(&str, bool)>, text_w: f32) -> f32 {
+    let lines = subtitle.map_or(1, |(text, _)| text_lines(text, SUBTITLE_SIZE, text_w));
+    ROW_H + (lines - 1) as f32 * SUBTITLE_LINE_H
+}
+
 fn estimate_btn_width(label: &str, style: ButtonStyle) -> f32 {
     match style {
         ButtonStyle::GhostIcon => 28.0,
@@ -991,14 +1132,7 @@ fn build_general_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
 
     b.add_section_heading("UsageDeck", 0.0);
 
-    // Row 1: Version + update status + Check for updates / Update available button.
-    let row_h = 68.0;
-    let card1 = DipRect::new(b.x, b.y, b.w, row_h);
-    b.items.push(ContentItem::Card { rect: card1 });
-    b.items.push(ContentItem::AppIcon {
-        rect: DipRect::new(b.x + 16.0, b.y + (row_h - 20.0) * 0.5, 20.0, 20.0),
-    });
-
+    // Row 1: Version + update status + Check for updates / Install button.
     let (btn_label, btn_style, btn_disabled) = if let Some(ver) = input.update_ready_version {
         let label = if ver.is_empty() {
             "Install update".to_string()
@@ -1016,6 +1150,22 @@ fn build_general_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
         )
     };
     let bw = estimate_btn_width(&btn_label, btn_style);
+    let title_x = b.x + 48.0;
+    let title_w = (b.x + b.w - 16.0 - bw - title_x - 16.0).max(100.0);
+    let version_title = format!("Version {}", input.app_version);
+    let status_text = update_status_line(input);
+    let status = (!status_text.is_empty()
+        && status_text != version_title
+        && status_text != format!("UsageDeck v{}", input.app_version))
+    .then_some((status_text.as_str(), false));
+    let row_h = row_height(status, title_w);
+
+    b.items.push(ContentItem::Card {
+        rect: DipRect::new(b.x, b.y, b.w, row_h),
+    });
+    b.items.push(ContentItem::AppIcon {
+        rect: DipRect::new(b.x + 16.0, b.y + (row_h - 20.0) * 0.5, 20.0, 20.0),
+    });
     let brect = DipRect::new(b.x + b.w - 16.0 - bw, b.y + (row_h - 32.0) * 0.5, bw, 32.0);
     b.items.push(ContentItem::Button {
         rect: brect,
@@ -1025,95 +1175,30 @@ fn build_general_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
         action: Action::CheckUpdates,
     });
     b.add_hit(brect, Action::CheckUpdates, !btn_disabled);
-
-    let title_x = b.x + 48.0;
-    let title_w = (brect.x - title_x - 16.0).max(100.0);
-    let version_title = format!("Version {}", input.app_version);
-    let show_status_sub = !input.update_status_text.is_empty()
-        && input.update_status_text != version_title
-        && input.update_status_text != format!("UsageDeck v{}", input.app_version);
-    if show_status_sub {
-        b.items.push(ContentItem::Text {
-            rect: DipRect::new(title_x, b.y + 14.0, title_w, 20.0),
-            text: version_title,
-            size: 14.0,
-            semi_bold: false,
-            muted: false,
-            warn: false,
-            align_right: false,
-            align_center: false,
-            mono: false,
-            wrap: false,
-        });
-        b.items.push(ContentItem::Text {
-            rect: DipRect::new(title_x, b.y + 36.0, title_w, 18.0),
-            text: input.update_status_text.to_string(),
-            size: 12.0,
-            semi_bold: false,
-            muted: true,
-            warn: false,
-            align_right: false,
-            align_center: false,
-            mono: false,
-            wrap: false,
-        });
-    } else {
-        b.items.push(ContentItem::Text {
-            rect: DipRect::new(title_x, b.y + (row_h - 20.0) * 0.5, title_w, 20.0),
-            text: version_title,
-            size: 14.0,
-            semi_bold: false,
-            muted: false,
-            warn: false,
-            align_right: false,
-            align_center: false,
-            mono: false,
-            wrap: false,
-        });
-    }
+    b.add_row_text(title_x, title_w, &version_title, status, false);
     b.y += row_h + 4.0;
 
-    // Row 2: Support + Account folder / Log folder / Copy diagnostics.
-    let card2 = DipRect::new(b.x, b.y, b.w, row_h);
-    b.items.push(ContentItem::Card { rect: card2 });
-    let support_btns = [
-        ("Account folder", Action::OpenAccountFolder),
-        ("Log folder", Action::OpenLogFolder),
-        ("Copy diagnostics", Action::CopyDiagnostics),
-    ];
-    let mut rx = b.x + b.w - 16.0;
-    for (lbl, act) in support_btns.iter().rev() {
-        let w = estimate_btn_width(lbl, ButtonStyle::Secondary);
-        rx -= w;
-        let r = DipRect::new(rx, b.y + (row_h - 32.0) * 0.5, w, 32.0);
-        b.items.push(ContentItem::Button {
-            rect: r,
-            label: (*lbl).to_string(),
-            style: ButtonStyle::Secondary,
-            disabled: false,
-            action: act.clone(),
-        });
-        b.add_hit(r, act.clone(), true);
-        rx -= 8.0;
-    }
-    b.items.push(ContentItem::Text {
-        rect: DipRect::new(
-            b.x + 16.0,
-            b.y + (row_h - 20.0) * 0.5,
-            (rx - b.x - 24.0).max(60.0),
-            20.0,
-        ),
-        text: "Support".to_string(),
-        size: 14.0,
-        semi_bold: false,
-        muted: false,
-        warn: false,
-        align_right: false,
-        align_center: false,
-        mono: false,
-        wrap: false,
+    let hold_text = input.update_hold.map(|hold| match &hold.went_back_from {
+        Some(version) => format!("Paused because you went back from version {version}"),
+        None => "Off. You can still check for updates yourself".to_string(),
     });
-    b.y += row_h + 26.0;
+    b.add_toggle_row(
+        "Update automatically",
+        hold_text.as_deref(),
+        input.update_hold.is_none(),
+        Action::ToggleAutomaticUpdates,
+    );
+
+    b.add_button_row(
+        "Support",
+        None,
+        &[
+            ("Account folder", true, Action::OpenAccountFolder),
+            ("Log folder", true, Action::OpenLogFolder),
+            ("Copy diagnostics", true, Action::CopyDiagnostics),
+        ],
+    );
+    b.y += 22.0;
 
     // Behavior rows
     b.add_toggle_row(
@@ -1134,6 +1219,8 @@ fn build_general_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
         input.settings.auto_hide_exhausted,
         Action::ToggleAutoHideExhausted,
     );
+
+    build_backups_section(b, input);
 
     // Theme section
     b.add_section_heading("Theme", 26.0);
@@ -1195,11 +1282,15 @@ fn build_general_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
 
     // App control row (replaces taskbar right-click Quit).
     b.y += 18.0;
-    let quit_h = 54.0;
-    let quit_card = DipRect::new(b.x, b.y, b.w, quit_h);
-    b.items.push(ContentItem::Card { rect: quit_card });
     let quit_label = "Quit UsageDeck";
     let quit_bw = estimate_btn_width(quit_label, ButtonStyle::Secondary);
+    let quit_text = "Exit UsageDeck and close the taskbar widget";
+    let quit_text_w = (b.w - 16.0 - quit_bw - 28.0).max(80.0);
+    let quit_lines = text_lines(quit_text, 13.5, quit_text_w);
+    let quit_text_h = 2.0 + quit_lines as f32 * 18.0;
+    let quit_h = 34.0 + quit_text_h;
+    let quit_card = DipRect::new(b.x, b.y, b.w, quit_h);
+    b.items.push(ContentItem::Card { rect: quit_card });
     let quit_rect = DipRect::new(
         b.x + b.w - 16.0 - quit_bw,
         b.y + (quit_h - 32.0) * 0.5,
@@ -1217,11 +1308,11 @@ fn build_general_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
     b.items.push(ContentItem::Text {
         rect: DipRect::new(
             b.x + 16.0,
-            b.y + (quit_h - 20.0) * 0.5,
-            (quit_rect.x - b.x - 28.0).max(80.0),
-            20.0,
+            b.y + (quit_h - quit_text_h) * 0.5,
+            quit_text_w,
+            quit_text_h,
         ),
-        text: "Exit UsageDeck and close the taskbar widget".to_string(),
+        text: quit_text.to_string(),
         size: 13.5,
         semi_bold: false,
         muted: true,
@@ -1229,9 +1320,109 @@ fn build_general_page(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
         align_right: false,
         align_center: false,
         mono: false,
-        wrap: false,
+        wrap: quit_lines > 1,
     });
     b.y += quit_h;
+}
+
+/// The updater's status under the version. The updater words "ready" for an app that installs on
+/// its own once Settings closes, which is not what happens while updates are held.
+fn update_status_line(input: &LayoutInput<'_>) -> String {
+    match input.update_ready_version {
+        Some(ver) if input.update_hold.is_some() && input.update_status_text != INSTALLING_TEXT => {
+            if ver.is_empty() {
+                "An update is ready to install".to_string()
+            } else {
+                format!("Version {ver} is ready to install")
+            }
+        }
+        _ => input.update_status_text.to_string(),
+    }
+}
+
+fn build_backups_section(b: &mut ContentBuilder, input: &LayoutInput<'_>) {
+    b.add_section_heading("Backups", 26.0);
+    let running = *input.backup_run == BackupRun::Running;
+    let title = match input.last_backup {
+        Some(last) => format!("Last backup: {}", backup_time(last.created)),
+        None => "No backup yet".to_string(),
+    };
+    let (subtitle, warn) = backup_status(input);
+    b.add_button_row(
+        &title,
+        Some((&subtitle, warn)),
+        &[
+            (
+                if running {
+                    "Backing up…"
+                } else {
+                    "Back up now"
+                },
+                !running,
+                Action::BackUpNow,
+            ),
+            // Not while a backup is being written: restoring quits the app.
+            (
+                "Restore…",
+                !running && input.last_backup.is_some(),
+                Action::RestoreBackup,
+            ),
+            ("Open folder", true, Action::OpenBackupFolder),
+        ],
+    );
+}
+
+/// Subtitle of the Backups card, and whether it is a warning.
+fn backup_status(input: &LayoutInput<'_>) -> (String, bool) {
+    if let BackupRun::Failed(reason) = input.backup_run {
+        return (format!("Backup failed: {reason}"), true);
+    }
+    let just_done = matches!(input.backup_run, BackupRun::Done { at_ms }
+        if input.now_ms.saturating_sub(*at_ms) < BACKUP_DONE_SHOWN_MS);
+    match input.last_backup.map_or(0, |last| last.keys_unreadable) {
+        0 if just_done => ("Backed up just now".to_string(), false),
+        0 => (
+            "Settings, accounts, history and keys, on this PC".to_string(),
+            false,
+        ),
+        n => (missing_keys_text(n), true),
+    }
+}
+
+pub fn missing_keys_text(n: usize) -> String {
+    if n == 1 {
+        "1 saved key could not be read and is not in it".to_string()
+    } else {
+        format!("{n} saved keys could not be read and are not in it")
+    }
+}
+
+/// "30 Dec 2026, 14:05"
+pub fn backup_time(at: DateTime<Local>) -> String {
+    at.format("%-d %b %Y, %H:%M").to_string()
+}
+
+/// One line of the Restore menu: when the backup was made and what for.
+pub fn backup_menu_line(backup: &Backup) -> String {
+    let why = match backup.trigger {
+        Trigger::Manual => "made by you".to_string(),
+        Trigger::BeforeRestore => "before a restore".to_string(),
+        Trigger::VersionChange | Trigger::BeforeUpdate => {
+            let version = |v: &Option<String>| v.as_deref()?.parse::<Version>().ok();
+            // Going back makes a backup too. "Before" the older version would say nothing about
+            // whose data is in it.
+            let went_back = matches!(
+                (version(&backup.data_version), version(&backup.to_version)),
+                (Some(from), Some(to)) if to < from
+            );
+            match (&backup.to_version, &backup.data_version) {
+                (Some(to), _) if !went_back => format!("before {to}"),
+                (_, Some(from)) => format!("version {from}"),
+                (_, None) => format!("before {}", backup.app_version),
+            }
+        }
+    };
+    format!("{} · {why}", backup_time(backup.created))
 }
 
 // ---- Page 2b: Style -------------------------------------------------------------------------
@@ -2721,5 +2912,359 @@ mod tests {
             .sub_label
             .as_ref()
             .is_some_and(|(txt, _)| txt.starts_with("Hidden until reset (")));
+    }
+
+    fn hold(went_back_from: Option<&str>) -> UpdateHold {
+        UpdateHold {
+            went_back_from: went_back_from.map(str::to_string),
+        }
+    }
+
+    fn backup(trigger: Trigger, data: Option<&str>, to: Option<&str>) -> Backup {
+        use chrono::TimeZone;
+        Backup {
+            id: "2026-12-30_14-05-12_v2.17.0".into(),
+            path: std::path::PathBuf::new(),
+            created: Local.with_ymd_and_hms(2026, 12, 30, 14, 5, 12).unwrap(),
+            trigger,
+            data_version: data.map(str::to_string),
+            app_version: "2.17.0".into(),
+            to_version: to.map(str::to_string),
+            files: 4,
+            bytes: 1000,
+            keys: 1,
+            keys_unreadable: 0,
+        }
+    }
+
+    const NOW_MS: u64 = 1_700_000_000_000;
+
+    /// General page of a 960 DIP wide window with nothing going on; tests change what they need.
+    fn general_input(settings: &Settings) -> LayoutInput<'_> {
+        LayoutInput {
+            client_w: DEFAULT_WIN_W_DIP,
+            client_h: DEFAULT_WIN_H_DIP,
+            page: PageId::General,
+            settings,
+            snapshot: None,
+            loading: false,
+            app_version: "2.17.0",
+            update_status_text: "",
+            update_checking: false,
+            update_ready_version: None,
+            update_hold: None,
+            last_backup: None,
+            backup_run: &BackupRun::Idle,
+            expanded_snoozed: None,
+            spend_range: SpendRange::Hours24,
+            scroll_y: 0.0,
+            now_ms: NOW_MS,
+            toast: None,
+        }
+    }
+
+    fn texts(layout: &SettingsLayout) -> Vec<&str> {
+        layout
+            .content_items
+            .iter()
+            .filter_map(|item| match item {
+                ContentItem::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_warning(layout: &SettingsLayout, wanted: &str) -> bool {
+        layout.content_items.iter().any(
+            |item| matches!(item, ContentItem::Text { text, warn: true, .. } if text == wanted),
+        )
+    }
+
+    /// Label and enabled state of the page's button for `wanted`.
+    fn button<'a>(layout: &'a SettingsLayout, wanted: &Action) -> (&'a str, bool) {
+        layout
+            .content_items
+            .iter()
+            .find_map(|item| match item {
+                ContentItem::Button {
+                    label,
+                    disabled,
+                    action,
+                    ..
+                } if action == wanted => Some((label.as_str(), !disabled)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no button for {wanted:?}"))
+    }
+
+    fn toggle_on(layout: &SettingsLayout, wanted: &Action) -> bool {
+        layout
+            .content_items
+            .iter()
+            .find_map(|item| match item {
+                ContentItem::Toggle {
+                    checked, action, ..
+                } if action == wanted => Some(*checked),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no toggle for {wanted:?}"))
+    }
+
+    #[test]
+    fn backups_card_without_a_backup_offers_only_to_make_one() {
+        let settings = Settings::default();
+        let layout = build_layout(&general_input(&settings));
+        let texts = texts(&layout);
+        assert!(texts.contains(&"No backup yet"));
+        assert!(texts.contains(&"Settings, accounts, history and keys, on this PC"));
+        assert_eq!(button(&layout, &Action::BackUpNow), ("Back up now", true));
+        assert_eq!(button(&layout, &Action::RestoreBackup), ("Restore…", false));
+        assert_eq!(
+            button(&layout, &Action::OpenBackupFolder),
+            ("Open folder", true)
+        );
+    }
+
+    #[test]
+    fn backups_card_follows_a_backup_from_start_to_result() {
+        let settings = Settings::default();
+        let mut last = backup(Trigger::Manual, Some("2.17.0"), None);
+        let show = |last: &Backup, run: &BackupRun, now_ms: u64| {
+            build_layout(&LayoutInput {
+                last_backup: Some(last),
+                backup_run: run,
+                now_ms,
+                ..general_input(&settings)
+            })
+        };
+
+        let idle = show(&last, &BackupRun::Idle, NOW_MS);
+        assert!(texts(&idle).contains(&"Last backup: 30 Dec 2026, 14:05"));
+        assert_eq!(button(&idle, &Action::RestoreBackup), ("Restore…", true));
+
+        // Restoring quits the app, so it has to wait for the backup being written.
+        let running = show(&last, &BackupRun::Running, NOW_MS);
+        assert_eq!(button(&running, &Action::BackUpNow), ("Backing up…", false));
+        assert_eq!(
+            button(&running, &Action::RestoreBackup),
+            ("Restore…", false)
+        );
+
+        let done = BackupRun::Done { at_ms: NOW_MS };
+        assert!(texts(&show(&last, &done, NOW_MS + 1000)).contains(&"Backed up just now"));
+        // "Just now" does not stay up for as long as the window does.
+        assert!(!texts(&show(&last, &done, NOW_MS + 61_000)).contains(&"Backed up just now"));
+
+        let failed = show(
+            &last,
+            &BackupRun::Failed("Access is denied.".into()),
+            NOW_MS,
+        );
+        assert!(is_warning(&failed, "Backup failed: Access is denied."));
+        assert_eq!(button(&failed, &Action::BackUpNow), ("Back up now", true));
+
+        last.keys_unreadable = 1;
+        assert!(is_warning(
+            &show(&last, &done, NOW_MS),
+            "1 saved key could not be read and is not in it"
+        ));
+        last.keys_unreadable = 2;
+        assert!(is_warning(
+            &show(&last, &BackupRun::Idle, NOW_MS),
+            "2 saved keys could not be read and are not in it"
+        ));
+    }
+
+    #[test]
+    fn disabled_buttons_do_not_take_clicks() {
+        let settings = Settings::default();
+        let layout = build_layout(&LayoutInput {
+            client_h: 2000.0,
+            backup_run: &BackupRun::Running,
+            ..general_input(&settings)
+        });
+        let enabled = |action: Action| {
+            layout
+                .hits
+                .iter()
+                .find(|h| h.action == action)
+                .map(|h| h.enabled)
+        };
+        assert_eq!(enabled(Action::BackUpNow), Some(false));
+        assert_eq!(enabled(Action::RestoreBackup), Some(false));
+        assert_eq!(enabled(Action::OpenBackupFolder), Some(true));
+        assert_eq!(enabled(Action::ToggleAutomaticUpdates), Some(true));
+    }
+
+    #[test]
+    fn update_switch_says_why_updates_are_held() {
+        let settings = Settings::default();
+        let show = |hold: Option<&UpdateHold>| {
+            build_layout(&LayoutInput {
+                update_hold: hold,
+                ..general_input(&settings)
+            })
+        };
+
+        let on = show(None);
+        assert!(toggle_on(&on, &Action::ToggleAutomaticUpdates));
+        assert!(texts(&on).contains(&"Update automatically"));
+
+        let went_back = show(Some(&hold(Some("3.0.0"))));
+        assert!(!toggle_on(&went_back, &Action::ToggleAutomaticUpdates));
+        assert!(texts(&went_back).contains(&"Paused because you went back from version 3.0.0"));
+
+        let by_user = show(Some(&hold(None)));
+        assert!(!toggle_on(&by_user, &Action::ToggleAutomaticUpdates));
+        assert!(texts(&by_user).contains(&"Off. You can still check for updates yourself"));
+    }
+
+    #[test]
+    fn a_held_update_waits_for_the_install_button() {
+        let settings = Settings::default();
+        let held = hold(None);
+        let installs_itself = "Update v3.0.0 ready — click Install or close Settings";
+        let show = |hold: Option<&UpdateHold>, status: &str| {
+            build_layout(&LayoutInput {
+                update_hold: hold,
+                update_ready_version: Some("3.0.0"),
+                update_status_text: status,
+                ..general_input(&settings)
+            })
+        };
+
+        let layout = show(Some(&held), installs_itself);
+        assert_eq!(
+            button(&layout, &Action::CheckUpdates),
+            ("Install v3.0.0", true)
+        );
+        assert!(texts(&layout).contains(&"Version 3.0.0 is ready to install"));
+        assert!(!texts(&layout).contains(&installs_itself));
+
+        assert!(texts(&show(Some(&held), INSTALLING_TEXT)).contains(&INSTALLING_TEXT));
+        assert!(texts(&show(None, installs_itself)).contains(&installs_itself));
+    }
+
+    /// Every button lies inside a card and touches neither text nor another button, and no text
+    /// needs more lines than its box has.
+    fn assert_general_page_fits(input: &LayoutInput<'_>) {
+        let layout = build_layout(input);
+        let overlaps = |a: DipRect, b: DipRect| {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        };
+        let inside = |a: DipRect, b: DipRect| {
+            a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h
+        };
+        let mut cards = Vec::new();
+        let mut text = Vec::new();
+        let mut controls = Vec::new();
+        for item in &layout.content_items {
+            match item {
+                ContentItem::Card { rect } => cards.push(*rect),
+                ContentItem::Text {
+                    rect,
+                    text: t,
+                    size,
+                    ..
+                } => {
+                    let lines = text_lines(t, *size, rect.w);
+                    assert!(
+                        lines as f32 * size * 1.33 <= rect.h + 0.5,
+                        "{t:?} needs {lines} lines at {} DIP",
+                        input.client_w
+                    );
+                    text.push((*rect, t.as_str()));
+                }
+                ContentItem::Button { rect, label, .. } => controls.push((*rect, label.as_str())),
+                ContentItem::Toggle { rect, .. } => controls.push((*rect, "toggle")),
+                _ => {}
+            }
+        }
+        for (i, (rect, label)) in controls.iter().enumerate() {
+            let at = input.client_w;
+            assert!(
+                cards.iter().any(|c| inside(*rect, *c)),
+                "{label:?} leaves its card at {at} DIP"
+            );
+            for (t, words) in &text {
+                assert!(!overlaps(*rect, *t), "{label:?} covers {words:?} at {at}");
+            }
+            for (other, other_label) in &controls[i + 1..] {
+                assert!(!overlaps(*rect, *other), "{label:?} covers {other_label:?}");
+            }
+        }
+        for pair in cards.windows(2) {
+            assert!(!overlaps(pair[0], pair[1]), "cards overlap");
+        }
+        assert!(cards
+            .iter()
+            .all(|c| c.y + c.h + CONTENT_PAD_BOTTOM_DIP <= layout.content_height + 0.5));
+    }
+
+    #[test]
+    fn general_page_fits_from_the_narrowest_window_up() {
+        let settings = Settings::default();
+        let went_back = hold(Some("3.0.0"));
+        let mut last = backup(Trigger::BeforeUpdate, Some("2.17.0"), Some("3.0.0"));
+        last.keys_unreadable = 12;
+        let failed = BackupRun::Failed(
+            "The process cannot access the file because it is being used by another process."
+                .into(),
+        );
+        for width in [
+            MIN_WIN_W_DIP,
+            700.0,
+            800.0,
+            880.0,
+            DEFAULT_WIN_W_DIP,
+            1600.0,
+        ] {
+            for run in [&BackupRun::Idle, &BackupRun::Running, &failed] {
+                for (last_backup, update_hold, ready) in [
+                    (None, None, None),
+                    (Some(&last), Some(&went_back), Some("3.0.0")),
+                ] {
+                    assert_general_page_fits(&LayoutInput {
+                        client_w: width,
+                        last_backup,
+                        update_hold,
+                        update_ready_version: ready,
+                        backup_run: run,
+                        ..general_input(&settings)
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restore_menu_lines_say_when_and_why() {
+        let line = |trigger, data, to| backup_menu_line(&backup(trigger, data, to));
+        let v = Some("2.17.0");
+        assert_eq!(
+            line(Trigger::BeforeUpdate, v, Some("3.0.0")),
+            "30 Dec 2026, 14:05 · before 3.0.0"
+        );
+        assert_eq!(
+            line(Trigger::Manual, v, None),
+            "30 Dec 2026, 14:05 · made by you"
+        );
+        assert_eq!(
+            line(Trigger::BeforeRestore, v, None),
+            "30 Dec 2026, 14:05 · before a restore"
+        );
+        assert_eq!(
+            line(Trigger::VersionChange, Some("2.16.13"), None),
+            "30 Dec 2026, 14:05 · version 2.16.13"
+        );
+        assert_eq!(
+            line(Trigger::VersionChange, None, None),
+            "30 Dec 2026, 14:05 · before 2.17.0"
+        );
+        // Went back from 3.0.0: the data in it is 3.0.0's.
+        assert_eq!(
+            line(Trigger::VersionChange, Some("3.0.0"), Some("2.17.0")),
+            "30 Dec 2026, 14:05 · version 3.0.0"
+        );
     }
 }
