@@ -1,19 +1,47 @@
-//! API-equivalent prices for Claude models, in dollars per million tokens.
+//! Token counts, what they cost, and the prices of the Claude models in the Claude Code logs.
 //!
-//! Source: the claude-api model reference, cached 2026-11-03, for input / output / cache read;
-//! `shared/prompt-caching.md` for the 1.25x (5-minute) / 2x (1-hour) cache-write multipliers.
-//! A model missing from the table is never priced as zero: the caller counts it as unpriced.
+//! The prices come from [`crate::usage::price_list`], so a new Claude model counts as soon as the
+//! public list has it. A model without a known price is never priced as zero: the caller counts it
+//! as unpriced.
 
+use crate::usage::{price_list, Speed};
+use crate::view::ProviderKind;
 use serde::{Deserialize, Serialize};
 
-/// Dollars per million tokens.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Dollars per million tokens. In JSON it is `[input, output, cache read, cache write (5 minutes),
+/// cache write (1 hour)]`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "[f64; 5]", into = "[f64; 5]")]
 pub struct Price {
     pub input: f64,
     pub output: f64,
     pub cache_write_5m: f64,
     pub cache_write_1h: f64,
     pub cache_read: f64,
+}
+
+impl From<[f64; 5]> for Price {
+    fn from([input, output, cache_read, cache_write_5m, cache_write_1h]: [f64; 5]) -> Self {
+        Self {
+            input,
+            output,
+            cache_write_5m,
+            cache_write_1h,
+            cache_read,
+        }
+    }
+}
+
+impl From<Price> for [f64; 5] {
+    fn from(p: Price) -> Self {
+        [
+            p.input,
+            p.output,
+            p.cache_read,
+            p.cache_write_5m,
+            p.cache_write_1h,
+        ]
+    }
 }
 
 /// Token counts of one reply (or a sum of replies). `output` already includes thinking tokens.
@@ -45,8 +73,8 @@ impl Tokens {
     }
 }
 
-/// Which of a model's prices one request pays. Only a model with a long-prompt price has more
-/// than `Standard`; it is chosen per request, from that request's prompt size.
+/// Which of a Claude model's prices one request pays. Only a model with a long-prompt price has
+/// more than `Standard`; it is chosen per request, from that request's prompt size.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -54,96 +82,37 @@ impl Tokens {
 pub enum Tier {
     #[default]
     Standard,
-    /// The prompt was longer than [`LONG_PROMPT_TOKENS`].
+    /// The prompt was longer than the model's limit for its normal price (Haiku 5.5: 100K tokens).
     LongPrompt,
 }
 
-/// Prompts longer than this pay a model's long-prompt price (Haiku 5.5: "up to 100K tokens").
-pub const LONG_PROMPT_TOKENS: u64 = 100_000;
-
-const fn row(input: f64, output: f64, cache_read: f64) -> Price {
-    Price {
-        input,
-        output,
-        cache_write_5m: input * 1.25,
-        cache_write_1h: input * 2.0,
-        cache_read,
-    }
-}
-
-struct Row {
-    model: &'static str,
-    standard: Price,
-    long_prompt: Option<Price>,
-}
-
-const fn flat(model: &'static str, price: Price) -> Row {
-    Row {
-        model,
-        standard: price,
-        long_prompt: None,
-    }
-}
-
-/// Model ids are matched after dropping a trailing `-YYYYMMDD` date.
-const TABLE: &[Row] = &[
-    flat("claude-fable-5-2", row(8.0, 40.0, 0.20)),
-    flat("claude-mythos-5-2", row(8.0, 40.0, 0.20)),
-    flat("claude-fable-5-1", row(10.0, 50.0, 0.25)),
-    flat("claude-mythos-5-1", row(10.0, 50.0, 0.25)),
-    // Provisional cache read: the reference gives none for Fable 5; Fable 5.1's, at the same
-    // input price.
-    flat("claude-fable-5", row(10.0, 50.0, 0.25)),
-    flat("claude-opus-5-5", row(4.0, 20.0, 0.20)),
-    flat("claude-opus-5", row(5.0, 25.0, 0.50)),
-    flat("claude-opus-4-8", row(5.0, 25.0, 0.50)),
-    flat("claude-opus-4-7", row(5.0, 25.0, 0.50)),
-    flat("claude-opus-4-6", row(5.0, 25.0, 0.50)),
-    flat("claude-sonnet-5-5", row(2.0, 10.0, 0.10)),
-    flat("claude-sonnet-5", row(2.0, 10.0, 0.20)),
-    flat("claude-sonnet-4-6", row(3.0, 15.0, 0.30)),
-    // Provisional cache reads: the reference lists none for Haiku 5.5; 0.1x input, as the probe
-    // used. Re-open when the reference gives a Haiku cache-read price.
-    Row {
-        model: "claude-haiku-5-5",
-        standard: row(0.10, 0.50, 0.01),
-        long_prompt: Some(row(0.50, 2.50, 0.05)),
-    },
-    flat("claude-haiku-4-5", row(1.0, 5.0, 0.10)),
-];
-
-/// Drop a trailing `-YYYYMMDD` release date: `claude-opus-5-5-20261001` -> `claude-opus-5-5`.
-fn base_model(model: &str) -> &str {
-    match model.rsplit_once('-') {
-        Some((head, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => head,
-        _ => model,
-    }
-}
-
-fn row_of(model: &str) -> Option<&'static Row> {
-    let base = base_model(model.trim());
-    TABLE.iter().find(|r| r.model == base)
+/// Claude Code can be pointed at other makers' models. They do not count toward Claude's limits,
+/// so they stay out of the Claude spend.
+fn is_claude(model: &str) -> bool {
+    model.contains("claude-")
 }
 
 /// The price tier one request of `model` with `tokens` pays.
 pub fn tier_of(model: &str, tokens: &Tokens) -> Tier {
-    match row_of(model) {
-        Some(Row {
-            long_prompt: Some(_),
-            ..
-        }) if tokens.prompt() > LONG_PROMPT_TOKENS => Tier::LongPrompt,
-        _ => Tier::Standard,
+    if is_claude(model) && price_list::tier_for(ProviderKind::Claude, model, tokens) > 0 {
+        Tier::LongPrompt
+    } else {
+        Tier::Standard
     }
 }
 
-/// The price of `model` at `tier`, or None for a model missing from the table (including
-/// `<synthetic>`). A model without a long-prompt price has one price for every tier.
+/// The price of a Claude model at `tier`, or None for one without a known price and for anything
+/// else (including `<synthetic>`). A model without a long-prompt price has one price for every
+/// tier.
 pub fn price_of(model: &str, tier: Tier) -> Option<Price> {
-    let row = row_of(model)?;
-    Some(match tier {
-        Tier::LongPrompt => row.long_prompt.unwrap_or(row.standard),
-        Tier::Standard => row.standard,
-    })
+    if !is_claude(model) {
+        return None;
+    }
+    let step = match tier {
+        Tier::Standard => 0,
+        Tier::LongPrompt => 1,
+    };
+    price_list::price_of_tier(ProviderKind::Claude, model, Speed::Standard, step)
 }
 
 /// The API-equivalent cost of `tokens` in dollars.
@@ -164,26 +133,29 @@ mod tests {
         price_of(model, Tier::Standard).unwrap_or_else(|| panic!("{model} is unpriced"))
     }
 
+    /// Anthropic's own prices, compared by hand in December 2026. They are what the built-in copy
+    /// of the public list has to say; a price Anthropic changes has to be changed here too.
     #[test]
-    fn every_row_resolves_with_and_without_a_release_date() {
+    fn claude_prices_are_the_ones_checked_by_hand() {
         let rows = [
             ("claude-fable-5-2", 8.0, 40.0, 0.20),
             ("claude-mythos-5-2", 8.0, 40.0, 0.20),
             ("claude-fable-5-1", 10.0, 50.0, 0.25),
             ("claude-mythos-5-1", 10.0, 50.0, 0.25),
-            ("claude-fable-5", 10.0, 50.0, 0.25),
+            ("claude-fable-5", 10.0, 50.0, 1.0),
+            ("claude-opus-5-6", 4.0, 20.0, 0.20),
             ("claude-opus-5-5", 4.0, 20.0, 0.20),
             ("claude-opus-5", 5.0, 25.0, 0.50),
             ("claude-opus-4-8", 5.0, 25.0, 0.50),
             ("claude-opus-4-7", 5.0, 25.0, 0.50),
             ("claude-opus-4-6", 5.0, 25.0, 0.50),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.10),
             ("claude-sonnet-5-5", 2.0, 10.0, 0.10),
             ("claude-sonnet-5", 2.0, 10.0, 0.20),
             ("claude-sonnet-4-6", 3.0, 15.0, 0.30),
             ("claude-haiku-5-5", 0.10, 0.50, 0.01),
             ("claude-haiku-4-5", 1.0, 5.0, 0.10),
         ];
-        assert_eq!(rows.len(), TABLE.len(), "every table row is checked");
         for (model, input, output, cache_read) in rows {
             let p = standard(model);
             assert_eq!(
@@ -283,7 +255,14 @@ mod tests {
 
     #[test]
     fn unknown_models_are_unpriced() {
-        for model in ["<synthetic>", "claude-mystery-9", "", "claude-opus"] {
+        // the last one has a price, but it is not Claude's
+        for model in [
+            "<synthetic>",
+            "claude-mystery-9",
+            "",
+            "claude-opus",
+            "gpt-5.5",
+        ] {
             assert!(price_of(model, Tier::Standard).is_none(), "{model}");
             assert_eq!(tier_of(model, &Tokens::default()), Tier::Standard);
         }

@@ -10,6 +10,7 @@ description = "UsageDeck core engine: providers, storage, Claude spend/pace, and
 aes-gcm = "0.10"
 base64 = "0.22"
 chrono.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 keyring = { version = "3", features = ["windows-native"] }
 log.workspace = true
 reqwest.workspace = true

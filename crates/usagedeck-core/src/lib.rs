@@ -35,6 +35,14 @@ pub fn default_log_dir() -> Option<PathBuf> {
     crash::default_log_dir()
 }
 
+/// What every request of this library has in common: encrypted, and never sent on elsewhere.
+pub(crate) fn hardened_http() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+}
+
 /// Shared engine state passed to every provider.
 pub struct Core {
     pub store: Store,
@@ -50,10 +58,8 @@ impl Core {
         providers::cursor::sweep_stale_temp_dirs();
         let cache = UsageCache::new(store.file(USAGE_CACHE_FILE));
         let seen = SeenAccounts::new(store.file(SEEN_ACCOUNTS_FILE));
-        let http = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        usage::price_list::use_saved(store.dir());
+        let http = hardened_http()
             .timeout(Duration::from_secs(20))
             .build()
             .expect("failed to build hardened HTTPS client");
