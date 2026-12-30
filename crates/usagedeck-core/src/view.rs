@@ -18,6 +18,7 @@ use crate::providers::cursor_usage::{CursorUsage, ModelSpend as CursorModelSpend
 use crate::providers::grok::GrokUsage;
 use crate::providers::opencode::{OpenCodeUsage, UsageWindow};
 use crate::store::{Settings, TaskbarExhaustedStyle, TaskbarMeterStyle, ThemeMode, WidgetProvider};
+use crate::usage::price_list::display_name;
 use crate::Core;
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -512,37 +513,10 @@ fn format_claude_spend_summary(spend: &claude_logs::Spend) -> Option<String> {
 /// `"claude-opus-5-5"` -> `"Opus 5.5"`, `"claude-fable-5-2-20261001"` -> `"Fable 5.2"`,
 /// `"claude-haiku-5"` -> `"Haiku 5"`; other ids stay as they are.
 pub fn model_label(id: &str) -> String {
-    let Some(rest) = id.strip_prefix("claude-") else {
-        return id.to_string();
-    };
-    let Some((family, after_family)) = rest.split_once('-') else {
-        return id.to_string();
-    };
-    if family.is_empty() || !family.bytes().all(|b| b.is_ascii_lowercase()) {
-        return id.to_string();
-    }
-    let major_len = after_family
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if major_len == 0 {
-        return id.to_string();
-    }
-    let major = &after_family[..major_len];
-    let tail = &after_family[major_len..];
-    let minor = tail.strip_prefix('-').and_then(|s| {
-        let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-        (n > 0).then_some(&s[..n])
-    });
-    let mut cap = String::with_capacity(family.len());
-    let mut chars = family.chars();
-    if let Some(first) = chars.next() {
-        cap.push(first.to_ascii_uppercase());
-        cap.push_str(chars.as_str());
-    }
-    match minor {
-        Some(min) => format!("{cap} {major}.{min}"),
-        None => format!("{cap} {major}"),
+    if id.starts_with("claude-") {
+        display_name(id)
+    } else {
+        id.to_string()
     }
 }
 
