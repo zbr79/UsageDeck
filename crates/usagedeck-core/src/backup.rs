@@ -191,8 +191,8 @@ pub fn prune(root: &Path) -> usize {
 }
 
 /// Whether a start of `current` must make a backup first: the version changed since the last
-/// start, or no backup made by `current` exists yet (an earlier attempt failed). False without
-/// data, and false when the version handing over already made one for this very update moments ago.
+/// start, or no backup made by or for `current` exists yet (an earlier attempt failed). False
+/// without data, and false when the version handing over made one for this very update moments ago.
 pub fn needs_startup_backup(
     data_dir: &Path,
     backups: &[Backup],
@@ -211,10 +211,12 @@ pub fn needs_startup_backup(
             && age <= TimeDelta::minutes(HANDOVER_MINUTES)
     });
     let changed = data_version != current;
-    let made_by_current = backups
-        .iter()
-        .any(|b| clean_version(&b.app_version) == current);
-    !handed_over && (changed || !made_by_current) && has_data(data_dir)
+    let made_for_current = backups.iter().any(|b| {
+        clean_version(&b.app_version) == current
+            || (b.trigger == Trigger::BeforeUpdate
+                && b.to_version.as_deref().and_then(clean_version) == current)
+    });
+    !handed_over && (changed || !made_for_current) && has_data(data_dir)
 }
 
 /// The backup to offer after going back from a newer version: the newest one whose data was last
@@ -2219,6 +2221,12 @@ mod tests {
                 true,
             ),
             ("handed over to another", &handover("3.0.1", 2), old, true),
+            (
+                "the start after a handover",
+                &handover("3.0.0", 600),
+                same,
+                false,
+            ),
             (
                 "handed over with other data",
                 &handover("3.0.0", 2),
